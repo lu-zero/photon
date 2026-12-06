@@ -14,9 +14,10 @@ use anyhow::{Context, bail, ensure};
 use model_loader::{Gguf, Value};
 use photon_core::{
     LevelConfig, PhotonConfig,
-    bundle::{PhotonBundle, TensorEntry},
+    bundle::{PhotonBundle, TensorEntry, names},
     config::ChunkerKind,
 };
+use serde::{Deserialize, Serialize};
 
 /// Metadata and tensor naming for the PHOTON GGUF schema.
 pub mod schema {
@@ -202,22 +203,318 @@ pub fn config_from_gguf(gguf: &Gguf) -> anyhow::Result<PhotonConfig> {
 
 /// Read every tensor of a PHOTON GGUF into a bundle.
 pub fn bundle_from_gguf(gguf: &Gguf) -> anyhow::Result<PhotonBundle> {
+    Ok(convert_gguf(gguf)?.bundle)
+}
+
+/// Exported tokenizer description.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TokenizerExport {
+    /// GGUF tokenizer family (`llama`, `gpt2`, ...).
+    pub model: String,
+    /// Vocabulary tokens.
+    pub tokens: Vec<String>,
+    /// SentencePiece/BPE scores, when present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scores: Option<Vec<f32>>,
+    /// GGUF token types, when present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token_types: Option<Vec<i32>>,
+    /// BPE merges, when present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merges: Option<Vec<String>>,
+    /// Beginning-of-sequence id.
+    pub bos_token_id: Option<u32>,
+    /// End-of-sequence id.
+    pub eos_token_id: Option<u32>,
+    /// Padding id.
+    pub pad_token_id: Option<u32>,
+    /// Whether the model expects a BOS token.
+    pub add_bos_token: Option<bool>,
+}
+
+/// Result of converting one GGUF file.
+#[derive(Debug, Clone)]
+pub struct Conversion {
+    /// Converted configuration and tensors.
+    pub bundle: PhotonBundle,
+    /// Tensor names imported from the source.
+    pub imported: Vec<String>,
+    /// Source tensors with no PHOTON counterpart.
+    pub skipped: Vec<String>,
+    /// Exported tokenizer, when the source carries one.
+    pub tokenizer: Option<TokenizerExport>,
+}
+
+impl Conversion {
+    /// Whether some source tensors were not imported.
+    pub fn is_partial(&self) -> bool {
+        !self.skipped.is_empty()
+    }
+}
+
+/// Convert a GGUF file: complete for `photon`, partial for `llama`.
+///
+/// A `llama` file contributes its token embedding and output head; the
+/// hierarchical encoder/decoder weights have no counterpart and are left for
+/// random initialization.
+pub fn convert_gguf(gguf: &Gguf) -> anyhow::Result<Conversion> {
+    let architecture = gguf
+        .architecture()
+        .context("GGUF has no general.architecture")?;
+    let mut conversion = match architecture {
+        schema::ARCH => photon_conversion(gguf)?,
+        "llama" => llama_conversion(gguf)?,
+        other => bail!(
+            "unsupported architecture {other:?}; expected {:?} or \"llama\"",
+            schema::ARCH
+        ),
+    };
+    conversion.tokenizer = tokenizer_from_gguf(gguf)?;
+    Ok(conversion)
+}
+
+fn photon_conversion(gguf: &Gguf) -> anyhow::Result<Conversion> {
     let config = config_from_gguf(gguf)?;
     let mut tensors = BTreeMap::new();
     for (name, info) in &gguf.tensors {
-        let data = gguf
-            .dequant_tensor(info)
-            .with_context(|| format!("dequantizing tensor {name}"))?;
-        let shape = logical_shape(&info.dims);
-        let numel: usize = shape.iter().product();
-        ensure!(
-            data.len() == numel,
-            "tensor {name}: {} values for {numel} elements",
-            data.len()
-        );
-        tensors.insert(name.clone(), TensorEntry { shape, data });
+        tensors.insert(name.clone(), tensor_entry(gguf, info)?);
     }
-    Ok(PhotonBundle { config, tensors })
+    let imported = tensors.keys().cloned().collect();
+    Ok(Conversion {
+        bundle: PhotonBundle { config, tensors },
+        imported,
+        skipped: Vec::new(),
+        tokenizer: None,
+    })
+}
+
+fn llama_conversion(gguf: &Gguf) -> anyhow::Result<Conversion> {
+    let config = llama_config(gguf)?;
+    let mut tensors = BTreeMap::new();
+    let mut imported = Vec::new();
+    let mut consumed = Vec::new();
+
+    if let Some(info) = gguf.tensors.get(names::TOKEN_EMBED) {
+        let entry = tensor_entry(gguf, info)?;
+        ensure!(
+            entry.shape == [config.vocab, config.d_model],
+            "token_embd.weight: expected [{}, {}], got {:?}",
+            config.vocab,
+            config.d_model,
+            entry.shape
+        );
+        tensors.insert(names::TOKEN_EMBED.to_string(), entry);
+        imported.push(names::TOKEN_EMBED.to_string());
+        consumed.push(names::TOKEN_EMBED);
+    }
+
+    let output = gguf
+        .tensors
+        .get("output.weight")
+        .map(|info| tensor_entry(gguf, info))
+        .transpose()?;
+    let head = match output {
+        Some(entry) => {
+            consumed.push("output.weight");
+            transpose_2d(&entry)?
+        }
+        None => {
+            let embed = tensors
+                .get(names::TOKEN_EMBED)
+                .context("llama GGUF has neither output.weight nor token_embd.weight")?;
+            transpose_2d(embed)?
+        }
+    };
+    ensure!(
+        head.shape == [config.d_model, config.vocab],
+        "lm head: expected [{}, {}], got {:?}",
+        config.d_model,
+        config.vocab,
+        head.shape
+    );
+    tensors.insert(names::LM_HEAD_WEIGHT.to_string(), head);
+    imported.push(names::LM_HEAD_WEIGHT.to_string());
+
+    let skipped = gguf
+        .tensors
+        .keys()
+        .filter(|name| !consumed.contains(&name.as_str()))
+        .cloned()
+        .collect();
+    Ok(Conversion {
+        bundle: PhotonBundle { config, tensors },
+        imported,
+        skipped,
+        tokenizer: None,
+    })
+}
+
+fn llama_config(gguf: &Gguf) -> anyhow::Result<PhotonConfig> {
+    let d_model = gguf
+        .meta_usize("llama.embedding_length")
+        .context("llama.embedding_length")?;
+    let n_head = gguf.meta_usize("llama.attention.head_count").unwrap_or(1);
+    let context = gguf.meta_usize("llama.context_length").unwrap_or(2048);
+    let rope_theta = gguf.meta_f64("llama.rope.freq_base").unwrap_or(10_000.0) as f32;
+    let vocab = gguf
+        .meta
+        .get("llama.vocab_size")
+        .and_then(Value::as_u64)
+        .map(|v| v as usize)
+        .or_else(|| {
+            // ggml order: [hidden, vocab]
+            gguf.tensors
+                .get(names::TOKEN_EMBED)
+                .and_then(|info| info.dims.get(1))
+                .map(|d| *d as usize)
+        })
+        .context("cannot determine the vocabulary size")?;
+
+    let (c1, c2) = (4usize, 4usize);
+    let compression = c1 * c2;
+    ensure!(
+        context >= compression,
+        "context length {context} is smaller than the {compression}-token meta-context"
+    );
+    let max_seq_len = context / compression * compression;
+
+    let heads1 = if (c1 * d_model) % n_head == 0 && ((c1 * d_model) / n_head) % 2 == 0 {
+        n_head
+    } else {
+        1
+    };
+    let heads2 = if d_model % n_head == 0 && (d_model / n_head) % 2 == 0 {
+        n_head
+    } else {
+        1
+    };
+    let mut level1 = LevelConfig::new(c1, c1 * d_model, heads1, c1, ChunkerKind::Concat);
+    level1.rope_theta = rope_theta;
+    let mut level2 = LevelConfig::new(c2, d_model, heads2, c2, ChunkerKind::Linear);
+    level2.rope_theta = rope_theta;
+
+    let mut config = PhotonConfig::new(vocab, d_model, max_seq_len, vec![level1, level2]);
+    if let Ok(eps) = gguf.meta_f64("llama.attention.layer_norm_rms_epsilon") {
+        config.norm_eps = eps;
+    }
+    config.validate()?;
+    Ok(config)
+}
+
+fn tensor_entry(gguf: &Gguf, info: &model_loader::TensorInfo) -> anyhow::Result<TensorEntry> {
+    let data = gguf
+        .dequant_tensor(info)
+        .with_context(|| format!("dequantizing tensor {}", info.name))?;
+    let shape = logical_shape(&info.dims);
+    let numel: usize = shape.iter().product();
+    ensure!(
+        data.len() == numel,
+        "tensor {}: {} values for {numel} elements",
+        info.name,
+        data.len()
+    );
+    Ok(TensorEntry { shape, data })
+}
+
+/// Transpose a row-major rank-2 tensor.
+pub fn transpose_2d(entry: &TensorEntry) -> anyhow::Result<TensorEntry> {
+    ensure!(
+        entry.shape.len() == 2,
+        "transpose needs a rank-2 tensor, got {:?}",
+        entry.shape
+    );
+    let [rows, cols] = [entry.shape[0], entry.shape[1]];
+    ensure!(entry.data.len() == rows * cols, "tensor data length mismatch");
+    let mut data = vec![0.0f32; rows * cols];
+    for r in 0..rows {
+        for c in 0..cols {
+            data[c * rows + r] = entry.data[r * cols + c];
+        }
+    }
+    Ok(TensorEntry {
+        shape: vec![cols, rows],
+        data,
+    })
+}
+
+/// Export tokenizer metadata, if the file has any.
+pub fn tokenizer_from_gguf(gguf: &Gguf) -> anyhow::Result<Option<TokenizerExport>> {
+    let Some(tokens) = array_str(gguf, "tokenizer.ggml.tokens")? else {
+        return Ok(None);
+    };
+    let id = |key: &str| gguf.meta.get(key).and_then(Value::as_u64).map(|v| v as u32);
+    Ok(Some(TokenizerExport {
+        model: gguf
+            .meta
+            .get("tokenizer.ggml.model")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_string(),
+        tokens,
+        scores: array_f32(gguf, "tokenizer.ggml.scores")?,
+        token_types: array_i32(gguf, "tokenizer.ggml.token_type")?,
+        merges: array_str(gguf, "tokenizer.ggml.merges")?,
+        bos_token_id: id("tokenizer.ggml.bos_token_id"),
+        eos_token_id: id("tokenizer.ggml.eos_token_id"),
+        pad_token_id: id("tokenizer.ggml.padding_token_id"),
+        add_bos_token: gguf
+            .meta
+            .get("tokenizer.ggml.add_bos_token")
+            .and_then(Value::as_bool),
+    }))
+}
+
+fn array_items<'a>(gguf: &'a Gguf, key: &str) -> anyhow::Result<Option<&'a [Value]>> {
+    match gguf.meta.get(key) {
+        None => Ok(None),
+        Some(Value::Array(items)) => Ok(Some(items)),
+        Some(other) => bail!("{key}: expected array, got {:?}", other.kind()),
+    }
+}
+
+fn array_str(gguf: &Gguf, key: &str) -> anyhow::Result<Option<Vec<String>>> {
+    array_items(gguf, key)?
+        .map(|items| {
+            items
+                .iter()
+                .map(|v| {
+                    v.as_str()
+                        .map(str::to_string)
+                        .with_context(|| format!("{key}: expected strings"))
+                })
+                .collect()
+        })
+        .transpose()
+}
+
+fn array_f32(gguf: &Gguf, key: &str) -> anyhow::Result<Option<Vec<f32>>> {
+    array_items(gguf, key)?
+        .map(|items| {
+            items
+                .iter()
+                .map(|v| {
+                    v.as_f64()
+                        .map(|v| v as f32)
+                        .with_context(|| format!("{key}: expected numbers"))
+                })
+                .collect()
+        })
+        .transpose()
+}
+
+fn array_i32(gguf: &Gguf, key: &str) -> anyhow::Result<Option<Vec<i32>>> {
+    array_items(gguf, key)?
+        .map(|items| {
+            items
+                .iter()
+                .map(|v| {
+                    v.as_i64()
+                        .map(|v| v as i32)
+                        .with_context(|| format!("{key}: expected integers"))
+                })
+                .collect()
+        })
+        .transpose()
 }
 
 /// Serialize a bundle to JSON.
@@ -228,6 +525,26 @@ pub fn bundle_to_json(bundle: &PhotonBundle) -> anyhow::Result<String> {
 /// Parse a bundle from JSON.
 pub fn bundle_from_json(json: &str) -> anyhow::Result<PhotonBundle> {
     Ok(serde_json::from_str(json)?)
+}
+
+/// Render a bundle's config and tensor inventory as text.
+pub fn bundle_summary(bundle: &PhotonBundle) -> String {
+    let mut out = String::new();
+    out.push_str("PHOTON bundle\n");
+    out.push_str(&format!(
+        "vocab={} d_model={} max_seq_len={} levels={} beta={} eps={}\n",
+        bundle.config.vocab,
+        bundle.config.d_model,
+        bundle.config.max_seq_len,
+        bundle.config.levels(),
+        bundle.config.recursive_weight,
+        bundle.config.norm_eps
+    ));
+    out.push_str(&format!("tensors ({} entries):\n", bundle.tensors.len()));
+    for (name, entry) in &bundle.tensors {
+        out.push_str(&format!("  {name}: {:?} f32\n", entry.shape));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -277,6 +594,36 @@ mod tests {
         fn meta_f64(&mut self, key: &str, value: f64) {
             self.meta
                 .push((key.as_bytes().to_vec(), 12, value.to_le_bytes().to_vec()));
+        }
+
+        fn meta_array_str(&mut self, key: &str, values: &[&str]) {
+            let mut payload = Vec::new();
+            payload.extend_from_slice(&8u32.to_le_bytes());
+            payload.extend_from_slice(&(values.len() as u64).to_le_bytes());
+            for value in values {
+                Self::push_str(&mut payload, value.as_bytes());
+            }
+            self.meta.push((key.as_bytes().to_vec(), 9, payload));
+        }
+
+        fn meta_array_f32(&mut self, key: &str, values: &[f32]) {
+            let mut payload = Vec::new();
+            payload.extend_from_slice(&6u32.to_le_bytes());
+            payload.extend_from_slice(&(values.len() as u64).to_le_bytes());
+            for value in values {
+                payload.extend_from_slice(&value.to_le_bytes());
+            }
+            self.meta.push((key.as_bytes().to_vec(), 9, payload));
+        }
+
+        fn meta_array_i32(&mut self, key: &str, values: &[i32]) {
+            let mut payload = Vec::new();
+            payload.extend_from_slice(&5u32.to_le_bytes());
+            payload.extend_from_slice(&(values.len() as u64).to_le_bytes());
+            for value in values {
+                payload.extend_from_slice(&value.to_le_bytes());
+            }
+            self.meta.push((key.as_bytes().to_vec(), 9, payload));
         }
 
         fn tensor_f32(&mut self, name: &str, logical_shape: &[usize], data: &[f32]) {
@@ -399,7 +746,7 @@ mod tests {
     #[test]
     fn rejects_non_photon_architectures() {
         let mut builder = GgufBuilder::new();
-        builder.meta_str(schema::ARCHITECTURE, "llama");
+        builder.meta_str(schema::ARCHITECTURE, "mistral");
         let gguf = Gguf::from_bytes(builder.build()).unwrap();
         let err = bundle_from_gguf(&gguf).unwrap_err().to_string();
         assert!(err.contains("unsupported architecture"), "{err}");
@@ -412,5 +759,70 @@ mod tests {
         assert!(bundle.tensors.contains_key(names::TOKEN_EMBED));
         assert!(bundle.tensors.contains_key(&(names::block(1, "enc", 0) + ".attn.qkv.weight")));
         assert!(bundle.tensors.contains_key(&names::dec_converter_weight(2)));
+    }
+
+    #[test]
+    fn llama_gguf_imports_embedding_and_head() {
+        let mut b = GgufBuilder::new();
+        b.meta_str("general.architecture", "llama");
+        b.meta_u32("llama.embedding_length", 4);
+        b.meta_u32("llama.block_count", 2);
+        b.meta_u32("llama.attention.head_count", 2);
+        b.meta_u32("llama.context_length", 32);
+        b.meta_f32("llama.rope.freq_base", 10_000.0);
+        b.meta_u32("llama.vocab_size", 5);
+
+        let embed: Vec<f32> = (0..20).map(|i| i as f32).collect();
+        let output: Vec<f32> = (0..20).map(|i| i as f32 * 0.5).collect();
+        b.tensor_f32("token_embd.weight", &[5, 4], &embed);
+        b.tensor_f32("output.weight", &[5, 4], &output);
+        b.tensor_f32("blk.0.attn_q.weight", &[4, 4], &vec![0.0; 16]);
+
+        let gguf = Gguf::from_bytes(b.build()).unwrap();
+        let conversion = convert_gguf(&gguf).unwrap();
+        assert_eq!(conversion.bundle.config.d_model, 4);
+        assert_eq!(conversion.bundle.config.vocab, 5);
+        assert_eq!(conversion.bundle.config.levels(), 2);
+        assert_eq!(conversion.bundle.config.max_seq_len, 32);
+        assert_eq!(conversion.bundle.tensors.len(), 2);
+        assert_eq!(conversion.skipped, vec!["blk.0.attn_q.weight"]);
+
+        let emb = conversion.bundle.tensors.get(names::TOKEN_EMBED).unwrap();
+        assert_eq!(emb.shape, [5, 4]);
+        assert_eq!(emb.data, embed);
+
+        let head = conversion.bundle.tensors.get(names::LM_HEAD_WEIGHT).unwrap();
+        assert_eq!(head.shape, [4, 5]);
+        for r in 0..4 {
+            for c in 0..5 {
+                assert_eq!(head.data[r * 5 + c], output[c * 4 + r]);
+            }
+        }
+
+        let device = Device::flex();
+        let model = Photon::apply_bundle(&conversion.bundle, &device, false).unwrap();
+        assert_eq!(model.embed.dims(), [5, 4]);
+    }
+
+    #[test]
+    fn tokenizer_metadata_is_exported() {
+        let mut b = GgufBuilder::new();
+        b.meta_str("tokenizer.ggml.model", "gpt2");
+        b.meta_array_str("tokenizer.ggml.tokens", &["a", "b", "c"]);
+        b.meta_array_f32("tokenizer.ggml.scores", &[0.0, -1.0, -2.0]);
+        b.meta_array_i32("tokenizer.ggml.token_type", &[1, 1, 2]);
+        b.meta_array_str("tokenizer.ggml.merges", &["a b"]);
+        b.meta_u32("tokenizer.ggml.bos_token_id", 1);
+        b.meta_u32("tokenizer.ggml.eos_token_id", 2);
+
+        let gguf = Gguf::from_bytes(b.build()).unwrap();
+        let tokenizer = tokenizer_from_gguf(&gguf).unwrap().unwrap();
+        assert_eq!(tokenizer.model, "gpt2");
+        assert_eq!(tokenizer.tokens, vec!["a", "b", "c"]);
+        assert_eq!(tokenizer.scores, Some(vec![0.0, -1.0, -2.0]));
+        assert_eq!(tokenizer.token_types, Some(vec![1, 1, 2]));
+        assert_eq!(tokenizer.merges, Some(vec!["a b".to_string()]));
+        assert_eq!(tokenizer.bos_token_id, Some(1));
+        assert_eq!(tokenizer.eos_token_id, Some(2));
     }
 }

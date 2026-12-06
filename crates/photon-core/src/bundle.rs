@@ -108,6 +108,8 @@ pub enum BundleError {
         /// Actual logical shape.
         actual: Vec<usize>,
     },
+    /// The binary bundle is malformed.
+    Format(String),
 }
 
 impl fmt::Display for BundleError {
@@ -120,6 +122,7 @@ impl fmt::Display for BundleError {
                 expected,
                 actual,
             } => write!(f, "tensor {name}: expected shape {expected:?}, got {actual:?}"),
+            Self::Format(msg) => write!(f, "bad bundle: {msg}"),
         }
     }
 }
@@ -416,6 +419,111 @@ fn has_block(map: &BTreeMap<String, TensorEntry>, prefix: &str) -> bool {
     map.keys().any(|k| k.starts_with(&prefix))
 }
 
+/// Magic bytes of the binary bundle format (version 1).
+pub const BUNDLE_MAGIC: &[u8; 8] = b"PHOTONB1";
+
+impl PhotonBundle {
+    /// Serialize to the compact binary format.
+    ///
+    /// Layout (little-endian):
+    /// `magic`, config JSON length + bytes, tensor count, then per tensor
+    /// `name`, rank, dims, element count and raw `f32` data.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let config = serde_json::to_vec(&self.config).expect("config is serializable");
+        let mut out = Vec::new();
+        out.extend_from_slice(BUNDLE_MAGIC);
+        out.extend_from_slice(&(config.len() as u64).to_le_bytes());
+        out.extend_from_slice(&config);
+        out.extend_from_slice(&(self.tensors.len() as u64).to_le_bytes());
+        for (name, entry) in &self.tensors {
+            out.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(&(entry.shape.len() as u32).to_le_bytes());
+            for dim in &entry.shape {
+                out.extend_from_slice(&(*dim as u64).to_le_bytes());
+            }
+            out.extend_from_slice(&(entry.data.len() as u64).to_le_bytes());
+            for value in &entry.data {
+                out.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    /// Parse the compact binary format written by [`Self::to_bytes`].
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, BundleError> {
+        let mut cursor = ByteCursor { bytes, pos: 0 };
+        if cursor.take(8)? != BUNDLE_MAGIC {
+            return Err(BundleError::Format("bad magic".into()));
+        }
+        let config_len = cursor.u64()? as usize;
+        let config_bytes = cursor.take(config_len)?;
+        let config: PhotonConfig = serde_json::from_slice(config_bytes)
+            .map_err(|err| BundleError::Format(format!("config: {err}")))?;
+        let count = cursor.u64()? as usize;
+        let mut tensors = BTreeMap::new();
+        for _ in 0..count {
+            let name_len = cursor.u32()? as usize;
+            let name = String::from_utf8(cursor.take(name_len)?.to_vec())
+                .map_err(|err| BundleError::Format(format!("tensor name: {err}")))?;
+            let rank = cursor.u32()? as usize;
+            let mut shape = Vec::with_capacity(rank);
+            for _ in 0..rank {
+                shape.push(cursor.u64()? as usize);
+            }
+            let len = cursor.u64()? as usize;
+            let mut data = Vec::with_capacity(len);
+            for _ in 0..len {
+                data.push(f32::from_le_bytes(cursor.take(4)?.try_into().unwrap()));
+            }
+            if shape.iter().product::<usize>() != data.len() {
+                return Err(BundleError::Shape {
+                    name,
+                    expected: shape,
+                    actual: vec![data.len()],
+                });
+            }
+            tensors.insert(name, TensorEntry { shape, data });
+        }
+        if cursor.pos != bytes.len() {
+            return Err(BundleError::Format("trailing bytes".into()));
+        }
+        Ok(Self { config, tensors })
+    }
+}
+
+struct ByteCursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> ByteCursor<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], BundleError> {
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or_else(|| BundleError::Format("offset overflow".into()))?;
+        if end > self.bytes.len() {
+            return Err(BundleError::Format(format!(
+                "unexpected end: need {n} bytes at {} of {}",
+                self.pos,
+                self.bytes.len()
+            )));
+        }
+        let out = &self.bytes[self.pos..end];
+        self.pos = end;
+        Ok(out)
+    }
+
+    fn u32(&mut self) -> Result<u32, BundleError> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+
+    fn u64(&mut self) -> Result<u64, BundleError> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -451,5 +559,34 @@ mod tests {
         let embed: Vec<f32> = loaded.embed.into_data().try_to_vec().unwrap();
         let expected: Vec<f32> = model.embed.into_data().try_to_vec().unwrap();
         assert_eq!(embed, expected);
+    }
+
+    #[test]
+    fn binary_bundle_round_trips() {
+        let device = crate::test_device();
+        let bundle = Photon::new(PhotonConfig::tiny(), &device).to_bundle();
+        let bytes = bundle.to_bytes();
+        assert!(bytes.starts_with(BUNDLE_MAGIC));
+        let back = PhotonBundle::from_bytes(&bytes).unwrap();
+        assert_eq!(bundle, back);
+    }
+
+    #[test]
+    fn binary_bundle_rejects_bad_magic_and_truncation() {
+        let device = crate::test_device();
+        let bundle = Photon::new(PhotonConfig::tiny(), &device).to_bundle();
+        let mut bytes = bundle.to_bytes();
+        bytes[0] = b'X';
+        assert!(matches!(
+            PhotonBundle::from_bytes(&bytes),
+            Err(BundleError::Format(_))
+        ));
+
+        let bytes = bundle.to_bytes();
+        let cut = bytes.len() - 4;
+        assert!(matches!(
+            PhotonBundle::from_bytes(&bytes[..cut]),
+            Err(BundleError::Format(_))
+        ));
     }
 }
