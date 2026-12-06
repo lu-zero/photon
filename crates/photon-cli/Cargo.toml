@@ -1,0 +1,19 @@
+[package]
+name = "photon-cli"
+description = "Tiny demo binary for the PHOTON draft"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+photon-core = { path = "../photon-core" }
+burn-tensor = { workspace = true, features = ["std"] }
+anyhow = { workspace = true }
+
+[features]
+default = ["flex"]
+cpu = ["photon-core/cpu", "burn-tensor/cpu"]
+flex = ["photon-core/flex", "burn-tensor/flex"]
+cuda = ["photon-core/cuda", "burn-tensor/cuda"]
+wgpu = ["photon-core/wgpu", "burn-tensor/cubecl-wgpu"]
