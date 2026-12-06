@@ -272,12 +272,22 @@ Implemented:
 
 - `photon-convert inspect <file.gguf>` prints the version, architecture,
   metadata and tensor inventory (logical row-major shapes, dtype, bytes).
-- `photon-convert convert <file.gguf> <out.json>` reads a PHOTON GGUF and
-  writes a `PhotonBundle` (config + dense f32 tensors) as JSON.
+- `photon-convert convert <file.gguf> <out.json|out.photon>` reads a PHOTON
+  GGUF and writes a `PhotonBundle` (config + dense f32 tensors) as JSON or as
+  the compact `PHOTONB1` binary format; `photon-convert bundle <file>` prints
+  a bundle summary.
 - `photon_core::bundle` defines the canonical tensor names and the
-  strict/lenient `Photon::from_bundle` / `apply_bundle` loaders.
+  strict/lenient `Photon::from_bundle` / `apply_bundle` loaders. The binary
+  format is a length-prefixed container (magic, config JSON, tensor records),
+  not a format prescribed by the paper.
+- Dense decoder GGUFs (`llama`, `qwen35`) are imported partially: the token
+  embedding is copied and the tied or explicit output head is transposed to
+  `[d_model, vocab]`. GGUF tokenizer metadata is exported next to the bundle.
 - The round-trip test builds a tiny PHOTON GGUF in memory, converts it, checks
   every tensor, loads it into a `Photon`, and re-exports an identical bundle.
+- Real-weight smoke test: `Qwen3.5-0.8B-Q4_K_M.gguf` converts to a 1.9 GB
+  binary bundle (2 imported tensors, 319 skipped) and loads in the burn-vllm
+  `photon-bridge` for a 16-token forward pass.
 
 The PHOTON GGUF schema:
 
@@ -288,9 +298,10 @@ The PHOTON GGUF schema:
 - tensor names from `photon_core::bundle::names` (`token_embd.weight`,
   `lm_head.*`, `level.{l}.enc.*`, `level.{l}.dec.*`).
 
-Not yet done: importing arbitrary LLaMA-family GGUFs (only `photon`
-architecture is accepted), tokenizer export, and a compact binary tensor
-format instead of JSON.
+Not yet done: a semantic mapping from a dense decoder's layers into PHOTON's
+hierarchical encoder/decoder (only the embedding and output head have direct
+counterparts), and support for further GGUF architectures beyond `photon`,
+`llama` and `qwen35`.
 
 ## 9. Decisions and open questions
 

@@ -5,8 +5,8 @@
 //! tensor uses the canonical names from `photon_core::bundle::names`.
 //!
 //! The converter is read-only and produces a [`PhotonBundle`]: a config plus
-//! dense `f32` tensors. Writing a compact binary format and a tokenizer are
-//! follow-ups.
+//! dense `f32` tensors. Bundles can be written as JSON or as the compact
+//! `PHOTONB1` binary format, and tokenizer metadata is exported alongside them.
 
 use std::collections::BTreeMap;
 
@@ -252,11 +252,11 @@ impl Conversion {
     }
 }
 
-/// Convert a GGUF file: complete for `photon`, partial for `llama`.
+/// Convert a GGUF file: complete for `photon`, partial for dense decoders.
 ///
-/// A `llama` file contributes its token embedding and output head; the
-/// hierarchical encoder/decoder weights have no counterpart and are left for
-/// random initialization.
+/// `llama` and `qwen35` files contribute their token embedding and output
+/// head; the hierarchical encoder/decoder weights have no counterpart and are
+/// left for random initialization.
 pub fn convert_gguf(gguf: &Gguf) -> anyhow::Result<Conversion> {
     let architecture = gguf
         .architecture()
@@ -264,8 +264,9 @@ pub fn convert_gguf(gguf: &Gguf) -> anyhow::Result<Conversion> {
     let mut conversion = match architecture {
         schema::ARCH => photon_conversion(gguf)?,
         "llama" => llama_conversion(gguf)?,
+        "qwen35" => qwen35_conversion(gguf)?,
         other => bail!(
-            "unsupported architecture {other:?}; expected {:?} or \"llama\"",
+            "unsupported architecture {other:?}; expected {:?}, \"llama\" or \"qwen35\"",
             schema::ARCH
         ),
     };
@@ -289,7 +290,21 @@ fn photon_conversion(gguf: &Gguf) -> anyhow::Result<Conversion> {
 }
 
 fn llama_conversion(gguf: &Gguf) -> anyhow::Result<Conversion> {
-    let config = llama_config(gguf)?;
+    let config = dense_config(gguf, "llama")?;
+    dense_conversion(gguf, config, "llama")
+}
+
+fn qwen35_conversion(gguf: &Gguf) -> anyhow::Result<Conversion> {
+    let config = dense_config(gguf, "qwen35")?;
+    dense_conversion(gguf, config, "qwen35")
+}
+
+/// Import the tensors a dense decoder shares with PHOTON.
+///
+/// The token embedding is copied as-is and the output head is transposed from
+/// `[vocab, d_model]` to `[d_model, vocab]`; when the source ties the head to
+/// the embedding, it is derived from the embedding.
+fn dense_conversion(gguf: &Gguf, config: PhotonConfig, arch: &str) -> anyhow::Result<Conversion> {
     let mut tensors = BTreeMap::new();
     let mut imported = Vec::new();
     let mut consumed = Vec::new();
@@ -298,7 +313,7 @@ fn llama_conversion(gguf: &Gguf) -> anyhow::Result<Conversion> {
         let entry = tensor_entry(gguf, info)?;
         ensure!(
             entry.shape == [config.vocab, config.d_model],
-            "token_embd.weight: expected [{}, {}], got {:?}",
+            "{arch}: token_embd.weight expected [{}, {}], got {:?}",
             config.vocab,
             config.d_model,
             entry.shape
@@ -319,15 +334,15 @@ fn llama_conversion(gguf: &Gguf) -> anyhow::Result<Conversion> {
             transpose_2d(&entry)?
         }
         None => {
-            let embed = tensors
-                .get(names::TOKEN_EMBED)
-                .context("llama GGUF has neither output.weight nor token_embd.weight")?;
+            let embed = tensors.get(names::TOKEN_EMBED).with_context(|| {
+                format!("{arch} GGUF has neither output.weight nor token_embd.weight")
+            })?;
             transpose_2d(embed)?
         }
     };
     ensure!(
         head.shape == [config.d_model, config.vocab],
-        "lm head: expected [{}, {}], got {:?}",
+        "{arch}: lm head expected [{}, {}], got {:?}",
         config.d_model,
         config.vocab,
         head.shape
@@ -349,16 +364,22 @@ fn llama_conversion(gguf: &Gguf) -> anyhow::Result<Conversion> {
     })
 }
 
-fn llama_config(gguf: &Gguf) -> anyhow::Result<PhotonConfig> {
+fn dense_config(gguf: &Gguf, arch: &str) -> anyhow::Result<PhotonConfig> {
     let d_model = gguf
-        .meta_usize("llama.embedding_length")
-        .context("llama.embedding_length")?;
-    let n_head = gguf.meta_usize("llama.attention.head_count").unwrap_or(1);
-    let context = gguf.meta_usize("llama.context_length").unwrap_or(2048);
-    let rope_theta = gguf.meta_f64("llama.rope.freq_base").unwrap_or(10_000.0) as f32;
+        .meta_usize(&format!("{arch}.embedding_length"))
+        .with_context(|| format!("{arch}.embedding_length"))?;
+    let n_head = gguf
+        .meta_usize(&format!("{arch}.attention.head_count"))
+        .unwrap_or(1);
+    let context = gguf
+        .meta_usize(&format!("{arch}.context_length"))
+        .unwrap_or(2048);
+    let rope_theta = gguf
+        .meta_f64(&format!("{arch}.rope.freq_base"))
+        .unwrap_or(10_000.0) as f32;
     let vocab = gguf
         .meta
-        .get("llama.vocab_size")
+        .get(&format!("{arch}.vocab_size"))
         .and_then(Value::as_u64)
         .map(|v| v as usize)
         .or_else(|| {
@@ -394,7 +415,7 @@ fn llama_config(gguf: &Gguf) -> anyhow::Result<PhotonConfig> {
     level2.rope_theta = rope_theta;
 
     let mut config = PhotonConfig::new(vocab, d_model, max_seq_len, vec![level1, level2]);
-    if let Ok(eps) = gguf.meta_f64("llama.attention.layer_norm_rms_epsilon") {
+    if let Ok(eps) = gguf.meta_f64(&format!("{arch}.attention.layer_norm_rms_epsilon")) {
         config.norm_eps = eps;
     }
     config.validate()?;
@@ -813,6 +834,42 @@ mod tests {
         let device = Device::flex();
         let model = Photon::apply_bundle(&conversion.bundle, &device, false).unwrap();
         assert_eq!(model.embed.dims(), [5, 4]);
+    }
+
+    #[test]
+    fn qwen35_gguf_imports_tied_embedding() {
+        let mut b = GgufBuilder::new();
+        b.meta_str("general.architecture", "qwen35");
+        b.meta_u32("qwen35.embedding_length", 4);
+        b.meta_u32("qwen35.attention.head_count", 2);
+        b.meta_u32("qwen35.context_length", 32);
+        b.meta_f32("qwen35.rope.freq_base", 10_000.0);
+        b.meta_f32("qwen35.attention.layer_norm_rms_epsilon", 1e-6);
+
+        let embed: Vec<f32> = (0..20).map(|i| i as f32).collect();
+        b.tensor_f32("token_embd.weight", &[5, 4], &embed);
+        b.tensor_f32("output_norm.weight", &[4], &[1.0; 4]);
+
+        let gguf = Gguf::from_bytes(b.build()).unwrap();
+        let conversion = convert_gguf(&gguf).unwrap();
+        assert_eq!(conversion.bundle.config.d_model, 4);
+        assert_eq!(conversion.bundle.config.vocab, 5);
+        assert_eq!(conversion.bundle.config.max_seq_len, 32);
+        assert!((conversion.bundle.config.norm_eps - 1e-6).abs() < 1e-12);
+        assert_eq!(conversion.bundle.tensors.len(), 2);
+        assert_eq!(conversion.skipped, vec!["output_norm.weight"]);
+
+        let head = conversion
+            .bundle
+            .tensors
+            .get(names::LM_HEAD_WEIGHT)
+            .unwrap();
+        assert_eq!(head.shape, [4, 5]);
+        for r in 0..4 {
+            for c in 0..5 {
+                assert_eq!(head.data[r * 5 + c], embed[c * 4 + r]);
+            }
+        }
     }
 
     #[test]
