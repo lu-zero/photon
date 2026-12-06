@@ -121,7 +121,10 @@ impl fmt::Display for BundleError {
                 name,
                 expected,
                 actual,
-            } => write!(f, "tensor {name}: expected shape {expected:?}, got {actual:?}"),
+            } => write!(
+                f,
+                "tensor {name}: expected shape {expected:?}, got {actual:?}"
+            ),
             Self::Format(msg) => write!(f, "bad bundle: {msg}"),
         }
     }
@@ -188,17 +191,41 @@ fn get_optional<const D: usize>(
 }
 
 fn put_block(map: &mut BTreeMap<String, TensorEntry>, prefix: &str, block: &TransformerBlock) {
-    put(map, format!("{prefix}.attn_norm.gamma"), &block.attn_norm.gamma);
-    put(map, format!("{prefix}.attn.qkv.weight"), &block.attn.qkv.weight);
+    put(
+        map,
+        format!("{prefix}.attn_norm.gamma"),
+        &block.attn_norm.gamma,
+    );
+    put(
+        map,
+        format!("{prefix}.attn.qkv.weight"),
+        &block.attn.qkv.weight,
+    );
     put(map, format!("{prefix}.attn.qkv.bias"), &block.attn.qkv.bias);
-    put(map, format!("{prefix}.attn.out.weight"), &block.attn.out.weight);
+    put(
+        map,
+        format!("{prefix}.attn.out.weight"),
+        &block.attn.out.weight,
+    );
     put(map, format!("{prefix}.attn.out.bias"), &block.attn.out.bias);
-    put(map, format!("{prefix}.ffn_norm.gamma"), &block.ffn_norm.gamma);
-    put(map, format!("{prefix}.ffn.gate.weight"), &block.ffn.gate.weight);
+    put(
+        map,
+        format!("{prefix}.ffn_norm.gamma"),
+        &block.ffn_norm.gamma,
+    );
+    put(
+        map,
+        format!("{prefix}.ffn.gate.weight"),
+        &block.ffn.gate.weight,
+    );
     put(map, format!("{prefix}.ffn.gate.bias"), &block.ffn.gate.bias);
     put(map, format!("{prefix}.ffn.up.weight"), &block.ffn.up.weight);
     put(map, format!("{prefix}.ffn.up.bias"), &block.ffn.up.bias);
-    put(map, format!("{prefix}.ffn.down.weight"), &block.ffn.down.weight);
+    put(
+        map,
+        format!("{prefix}.ffn.down.weight"),
+        &block.ffn.down.weight,
+    );
     put(map, format!("{prefix}.ffn.down.bias"), &block.ffn.down.bias);
 }
 
@@ -258,8 +285,16 @@ impl Photon {
     pub fn to_bundle(&self) -> PhotonBundle {
         let mut tensors = BTreeMap::new();
         put(&mut tensors, names::TOKEN_EMBED.to_string(), &self.embed);
-        put(&mut tensors, names::LM_HEAD_WEIGHT.to_string(), &self.lm_head.weight);
-        put(&mut tensors, names::LM_HEAD_BIAS.to_string(), &self.lm_head.bias);
+        put(
+            &mut tensors,
+            names::LM_HEAD_WEIGHT.to_string(),
+            &self.lm_head.weight,
+        );
+        put(
+            &mut tensors,
+            names::LM_HEAD_BIAS.to_string(),
+            &self.lm_head.bias,
+        );
 
         for l in 1..=self.config.levels() {
             put(&mut tensors, names::start(l), &self.start_latents[l - 1]);
@@ -321,7 +356,12 @@ impl Photon {
         let map = &bundle.tensors;
         let levels = model.config.levels();
 
-        if let Some(v) = get_optional(map, names::TOKEN_EMBED, [bundle.config.vocab, bundle.config.d_model], device)? {
+        if let Some(v) = get_optional(
+            map,
+            names::TOKEN_EMBED,
+            [bundle.config.vocab, bundle.config.d_model],
+            device,
+        )? {
             model.embed = v;
         } else if strict {
             return Err(BundleError::Missing(names::TOKEN_EMBED.into()));
@@ -356,7 +396,9 @@ impl Photon {
                     } else if strict {
                         return Err(BundleError::Missing(names::enc_chunker_weight(l)));
                     }
-                    if let Some(v) = get_optional(map, &names::enc_chunker_bias(l), [cfg.hidden], device)? {
+                    if let Some(v) =
+                        get_optional(map, &names::enc_chunker_bias(l), [cfg.hidden], device)?
+                    {
                         linear.bias = v;
                     } else if strict {
                         return Err(BundleError::Missing(names::enc_chunker_bias(l)));
@@ -370,7 +412,15 @@ impl Photon {
                 let dim = cfg.hidden;
                 let ffn = cfg.ffn_hidden();
                 if strict || has_block(map, &prefix) {
-                    let block = load_block(map, &prefix, dim, ffn, cfg.heads, model.config.norm_eps, device)?;
+                    let block = load_block(
+                        map,
+                        &prefix,
+                        dim,
+                        ffn,
+                        cfg.heads,
+                        model.config.norm_eps,
+                        device,
+                    )?;
                     model.encoder[l - 1].blocks[b] = block;
                 }
             }
@@ -394,12 +444,22 @@ impl Photon {
                 let dim = prev;
                 let ffn = cfg.ffn_mult * prev;
                 if strict || has_block(map, &prefix) {
-                    let block = load_block(map, &prefix, dim, ffn, cfg.heads, model.config.norm_eps, device)?;
+                    let block = load_block(
+                        map,
+                        &prefix,
+                        dim,
+                        ffn,
+                        cfg.heads,
+                        model.config.norm_eps,
+                        device,
+                    )?;
                     model.decoder[l - 1].local.blocks[b] = block;
                 }
             }
 
-            if let Some(v) = get_optional(map, &names::dec_out_proj_weight(l), [prev, prev], device)? {
+            if let Some(v) =
+                get_optional(map, &names::dec_out_proj_weight(l), [prev, prev], device)?
+            {
                 model.decoder[l - 1].local.out_proj.weight = v;
             } else if strict {
                 return Err(BundleError::Missing(names::dec_out_proj_weight(l)));

@@ -167,7 +167,9 @@ impl PhotonConfig {
             let l = i + 1;
             let prev = self.input_hidden(l);
             if level.chunk_len == 0 {
-                return Err(ConfigError::new(format!("level {l}: chunk_len must be non-zero")));
+                return Err(ConfigError::new(format!(
+                    "level {l}: chunk_len must be non-zero"
+                )));
             }
             if level.hidden == 0 || level.heads == 0 || level.converter_rank == 0 {
                 return Err(ConfigError::new(format!(
@@ -192,7 +194,9 @@ impl PhotonConfig {
                 )));
             }
             if level.ffn_mult == 0 {
-                return Err(ConfigError::new(format!("level {l}: ffn_mult must be non-zero")));
+                return Err(ConfigError::new(format!(
+                    "level {l}: ffn_mult must be non-zero"
+                )));
             }
             if !(level.rope_theta.is_finite() && level.rope_theta > 0.0) {
                 return Err(ConfigError::new(format!(

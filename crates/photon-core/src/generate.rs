@@ -148,8 +148,7 @@ impl<'a> PhotonPath<'a> {
             })
             .collect();
         let mut top_cache = model.encoder[levels - 1].new_cache();
-        let _ = model.encoder[levels - 1]
-            .encode_summaries_cached(top_inputs, &mut top_cache);
+        let _ = model.encoder[levels - 1].encode_summaries_cached(top_inputs, &mut top_cache);
         Self {
             model,
             prompt,
@@ -181,7 +180,10 @@ impl<'a> PhotonPath<'a> {
                     state = local.step_cached(&mut cache, state);
                 }
                 if l == 1 {
-                    let logits = self.model.lm_head.forward(state.clone().unsqueeze_dim::<2>(0));
+                    let logits = self
+                        .model
+                        .lm_head
+                        .forward(state.clone().unsqueeze_dim::<2>(0));
                     let token = logits.argmax(1).squeeze_dim::<1>(1);
                     tokens.push(token.into_scalar::<i32>());
                 }
@@ -213,10 +215,16 @@ impl ScheduleModel for PhotonPath<'_> {
 
     fn reencode_top_inputs(&mut self, tokens: &[i32]) -> Tensor<2> {
         let levels = self.model.config.levels();
-        let all: Vec<i32> = self.prompt.iter().copied().chain(tokens.iter().copied()).collect();
-        let out = self
-            .model
-            .forward(Tensor::<1, Int>::from_ints(all.as_slice(), &self.model.device));
+        let all: Vec<i32> = self
+            .prompt
+            .iter()
+            .copied()
+            .chain(tokens.iter().copied())
+            .collect();
+        let out = self.model.forward(Tensor::<1, Int>::from_ints(
+            all.as_slice(),
+            &self.model.device,
+        ));
         for l in 1..=levels {
             let units = out.encoder_states[l].dims()[0];
             self.prev_latents[l - 1] = out.encoder_states[l]
@@ -235,8 +243,8 @@ impl ScheduleModel for PhotonPath<'_> {
     fn top_reset(&mut self, top_inputs: Tensor<2>) -> Tensor<2> {
         let levels = self.model.config.levels();
         self.top_cache = self.model.encoder[levels - 1].new_cache();
-        let states = self.model.encoder[levels - 1]
-            .encode_summaries_cached(top_inputs, &mut self.top_cache);
+        let states =
+            self.model.encoder[levels - 1].encode_summaries_cached(top_inputs, &mut self.top_cache);
         let last = states.dims()[0] - 1;
         states.narrow(0, last, 1)
     }
@@ -269,10 +277,7 @@ impl Photon {
         );
 
         let mut tokens: Vec<i32> = prompt.into_data().try_to_vec().unwrap();
-        let out = self.forward(Tensor::<1, Int>::from_ints(
-            tokens.as_slice(),
-            &self.device,
-        ));
+        let out = self.forward(Tensor::<1, Int>::from_ints(tokens.as_slice(), &self.device));
         let top = &self.config.levels[levels - 1];
         let top_inputs = self.encoder[levels - 1].chunker.forward(
             out.encoder_states[levels - 1].clone(),
@@ -370,7 +375,9 @@ mod tests {
         fn reencode_top_inputs(&mut self, tokens: &[i32]) -> Tensor<2> {
             let chunks: Vec<Tensor<2>> = tokens.chunks(2).map(|c| chunker(bottleneck(c))).collect();
             Tensor::cat(
-                std::iter::once(self.initial.clone()).chain(chunks).collect(),
+                std::iter::once(self.initial.clone())
+                    .chain(chunks)
+                    .collect(),
                 0,
             )
         }

@@ -17,11 +17,7 @@ impl Linear {
     /// Create a layer with Kaiming-normal weights and a zero bias.
     pub fn new(in_dim: usize, out_dim: usize, device: &Device) -> Self {
         let std = (2.0 / (in_dim + out_dim) as f64).sqrt();
-        let weight = Tensor::<2>::random(
-            [in_dim, out_dim],
-            Distribution::Normal(0.0, std),
-            device,
-        );
+        let weight = Tensor::<2>::random([in_dim, out_dim], Distribution::Normal(0.0, std), device);
         let bias = Tensor::<1>::zeros([out_dim], device);
         Self { weight, bias }
     }
@@ -140,7 +136,10 @@ impl RotaryEmbedding {
             .clone()
             .narrow(0, offset, seq)
             .reshape([1, seq, half, 1]);
-        let even = x_even.clone().mul(cos.clone()).sub(x_odd.clone().mul(sin.clone()));
+        let even = x_even
+            .clone()
+            .mul(cos.clone())
+            .sub(x_odd.clone().mul(sin.clone()));
         let odd = x_even.mul(sin).add(x_odd.mul(cos));
         Tensor::cat(vec![even, odd], 3).reshape([heads, seq, head_dim])
     }

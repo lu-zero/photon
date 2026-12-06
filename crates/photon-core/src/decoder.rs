@@ -72,13 +72,7 @@ impl LocalContextDecoder {
     ) -> Self {
         let blocks = (0..cfg.decoder_layers)
             .map(|_| {
-                TransformerBlock::new(
-                    out_dim,
-                    cfg.heads,
-                    cfg.ffn_mult * out_dim,
-                    norm_eps,
-                    device,
-                )
+                TransformerBlock::new(out_dim, cfg.heads, cfg.ffn_mult * out_dim, norm_eps, device)
             })
             .collect();
         assert_eq!(out_dim % cfg.heads, 0, "heads must divide the level width");
@@ -192,11 +186,7 @@ impl DecoderLevel {
     }
 
     /// Teacher-forced reconstruction.
-    pub fn forward_teacher(
-        &self,
-        prev_latents: Tensor<2>,
-        targets: Tensor<2>,
-    ) -> Tensor<2> {
+    pub fn forward_teacher(&self, prev_latents: Tensor<2>, targets: Tensor<2>) -> Tensor<2> {
         let prefix = self.converter.forward(prev_latents);
         self.local.forward_teacher(prefix, targets)
     }
@@ -260,12 +250,7 @@ mod tests {
                 );
             }
             // Teacher forcing feeds the ground-truth prefix, not the prediction.
-            decoded.push(
-                targets
-                    .clone()
-                    .narrow(0, j, 1)
-                    .squeeze_dim::<1>(0),
-            );
+            decoded.push(targets.clone().narrow(0, j, 1).squeeze_dim::<1>(0));
         }
     }
 

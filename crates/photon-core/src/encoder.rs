@@ -71,21 +71,13 @@ impl EncoderLevel {
     ) -> Self {
         let chunker = match cfg.chunker {
             ChunkerKind::Concat => Chunker::Concat,
-            ChunkerKind::Linear => Chunker::Linear(Linear::new(
-                cfg.chunk_len * prev_hidden,
-                cfg.hidden,
-                device,
-            )),
+            ChunkerKind::Linear => {
+                Chunker::Linear(Linear::new(cfg.chunk_len * prev_hidden, cfg.hidden, device))
+            }
         };
         let blocks = (0..cfg.encoder_layers)
             .map(|_| {
-                TransformerBlock::new(
-                    cfg.hidden,
-                    cfg.heads,
-                    cfg.ffn_hidden(),
-                    norm_eps,
-                    device,
-                )
+                TransformerBlock::new(cfg.hidden, cfg.heads, cfg.ffn_hidden(), norm_eps, device)
             })
             .collect();
         Self {

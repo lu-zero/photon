@@ -14,12 +14,7 @@ pub fn causal_mask(seq: usize, device: &Device) -> Tensor<3> {
 
 /// Additive causal mask for `seq` new queries against `total` keys, where the
 /// first new query sits at absolute position `offset`.
-pub fn causal_mask_offset(
-    seq: usize,
-    total: usize,
-    offset: usize,
-    device: &Device,
-) -> Tensor<3> {
+pub fn causal_mask_offset(seq: usize, total: usize, offset: usize, device: &Device) -> Tensor<3> {
     assert!(offset + seq <= total, "mask window exceeds the key length");
     let mut data = vec![MASK_VALUE; seq * total];
     for i in 0..seq {
@@ -186,10 +181,16 @@ mod tests {
     #[test]
     fn causal_mask_is_lower_triangular() {
         let device = crate::test_device();
-        let mask: Vec<f32> = causal_mask(3, &device).into_data().try_to_vec::<f32>().unwrap();
-        assert_eq!(mask, vec![
-            0.0, MASK_VALUE, MASK_VALUE, 0.0, 0.0, MASK_VALUE, 0.0, 0.0, 0.0
-        ]);
+        let mask: Vec<f32> = causal_mask(3, &device)
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap();
+        assert_eq!(
+            mask,
+            vec![
+                0.0, MASK_VALUE, MASK_VALUE, 0.0, 0.0, MASK_VALUE, 0.0, 0.0, 0.0
+            ]
+        );
     }
 
     #[test]

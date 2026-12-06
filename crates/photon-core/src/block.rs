@@ -18,13 +18,7 @@ pub struct TransformerBlock {
 
 impl TransformerBlock {
     /// Build a block of width `dim`.
-    pub fn new(
-        dim: usize,
-        heads: usize,
-        ffn_hidden: usize,
-        eps: f64,
-        device: &Device,
-    ) -> Self {
+    pub fn new(dim: usize, heads: usize, ffn_hidden: usize, eps: f64, device: &Device) -> Self {
         Self {
             attn_norm: RmsNorm::new(dim, eps, device),
             attn: MultiHeadAttention::new(dim, heads, device),
@@ -34,12 +28,7 @@ impl TransformerBlock {
     }
 
     /// Apply the block. Attention is causal over `[seq, dim]`.
-    pub fn forward(
-        &self,
-        x: Tensor<2>,
-        rope: &RotaryEmbedding,
-        rope_offset: usize,
-    ) -> Tensor<2> {
+    pub fn forward(&self, x: Tensor<2>, rope: &RotaryEmbedding, rope_offset: usize) -> Tensor<2> {
         self.forward_cached(x, rope, rope_offset, &mut KvCache::new())
     }
 
@@ -51,12 +40,9 @@ impl TransformerBlock {
         rope_offset: usize,
         cache: &mut KvCache,
     ) -> Tensor<2> {
-        let attn = self.attn.forward_cached(
-            self.attn_norm.forward(x.clone()),
-            rope,
-            rope_offset,
-            cache,
-        );
+        let attn =
+            self.attn
+                .forward_cached(self.attn_norm.forward(x.clone()), rope, rope_offset, cache);
         let x = x.add(attn);
         let ffn = self.ffn.forward(self.ffn_norm.forward(x.clone()));
         x.add(ffn)

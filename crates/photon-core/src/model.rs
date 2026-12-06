@@ -3,10 +3,7 @@
 use burn_tensor::{Device, Distribution, Int, Tensor};
 
 use crate::{
-    config::PhotonConfig,
-    decoder::DecoderLevel,
-    encoder::EncoderLevel,
-    index::Hierarchy,
+    config::PhotonConfig, decoder::DecoderLevel, encoder::EncoderLevel, index::Hierarchy,
     layers::Linear,
 };
 
@@ -85,11 +82,7 @@ impl Photon {
             .levels
             .iter()
             .map(|level| {
-                Tensor::<1>::random(
-                    [level.hidden],
-                    Distribution::Normal(0.0, 0.02),
-                    device,
-                )
+                Tensor::<1>::random([level.hidden], Distribution::Normal(0.0, 0.02), device)
             })
             .collect();
         Self {

@@ -56,7 +56,10 @@ pub fn recursive_loss(
             target.dims(),
             "level {l}: reconstruction and encoder state shapes differ"
         );
-        let distance = cosine_similarity(recon, target).mean().neg().add_scalar(1.0);
+        let distance = cosine_similarity(recon, target)
+            .mean()
+            .neg()
+            .add_scalar(1.0);
         total = Some(match total {
             None => distance,
             Some(acc) => acc.add(distance),
@@ -125,9 +128,7 @@ mod tests {
         let h = Hierarchy::new(4, &[2]).unwrap();
         let a = Tensor::<2>::from_floats([[1.0, 0.0], [0.0, 1.0]], &device);
         let b = Tensor::<2>::from_floats([[0.0, 1.0], [1.0, 0.0]], &device);
-        let loss: f32 = recursive_loss(&[a], &[b], &h)
-            .into_scalar::<f32>()
-            .into();
+        let loss: f32 = recursive_loss(&[a], &[b], &h).into_scalar::<f32>().into();
         assert!((loss - 1.0).abs() < 1e-5, "loss = {loss}");
     }
 

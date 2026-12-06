@@ -29,7 +29,10 @@ fn main() -> Result<()> {
             if let Some(tokenizer) = &conversion.tokenizer {
                 let path = format!("{output}.tokenizer.json");
                 std::fs::write(&path, serde_json::to_string_pretty(tokenizer)?)?;
-                println!("wrote tokenizer ({} tokens) to {path}", tokenizer.tokens.len());
+                println!(
+                    "wrote tokenizer ({} tokens) to {path}",
+                    tokenizer.tokens.len()
+                );
             }
             println!(
                 "wrote {} tensors ({} imported, {} skipped) to {output}",

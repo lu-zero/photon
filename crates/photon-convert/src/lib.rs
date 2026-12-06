@@ -424,7 +424,10 @@ pub fn transpose_2d(entry: &TensorEntry) -> anyhow::Result<TensorEntry> {
         entry.shape
     );
     let [rows, cols] = [entry.shape[0], entry.shape[1]];
-    ensure!(entry.data.len() == rows * cols, "tensor data length mismatch");
+    ensure!(
+        entry.data.len() == rows * cols,
+        "tensor data length mismatch"
+    );
     let mut data = vec![0.0f32; rows * cols];
     for r in 0..rows {
         for c in 0..cols {
@@ -550,8 +553,8 @@ pub fn bundle_summary(bundle: &PhotonBundle) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use photon_core::{Photon, bundle::names};
     use burn_tensor::Device;
+    use photon_core::{Photon, bundle::names};
 
     // --- minimal GGUF v3 writer for fixtures -----------------------------
 
@@ -757,7 +760,11 @@ mod tests {
         let device = Device::flex();
         let bundle = Photon::new(PhotonConfig::tiny(), &device).to_bundle();
         assert!(bundle.tensors.contains_key(names::TOKEN_EMBED));
-        assert!(bundle.tensors.contains_key(&(names::block(1, "enc", 0) + ".attn.qkv.weight")));
+        assert!(
+            bundle
+                .tensors
+                .contains_key(&(names::block(1, "enc", 0) + ".attn.qkv.weight"))
+        );
         assert!(bundle.tensors.contains_key(&names::dec_converter_weight(2)));
     }
 
@@ -791,7 +798,11 @@ mod tests {
         assert_eq!(emb.shape, [5, 4]);
         assert_eq!(emb.data, embed);
 
-        let head = conversion.bundle.tensors.get(names::LM_HEAD_WEIGHT).unwrap();
+        let head = conversion
+            .bundle
+            .tensors
+            .get(names::LM_HEAD_WEIGHT)
+            .unwrap();
         assert_eq!(head.shape, [4, 5]);
         for r in 0..4 {
             for c in 0..5 {
