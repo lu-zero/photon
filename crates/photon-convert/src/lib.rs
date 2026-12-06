@@ -241,6 +241,8 @@ pub struct Conversion {
     pub imported: Vec<String>,
     /// Source tensors with no PHOTON counterpart.
     pub skipped: Vec<String>,
+    /// Whether every PHOTON tensor is present in the bundle.
+    pub complete: bool,
     /// Exported tokenizer, when the source carries one.
     pub tokenizer: Option<TokenizerExport>,
 }
@@ -285,18 +287,23 @@ fn photon_conversion(gguf: &Gguf) -> anyhow::Result<Conversion> {
         bundle: PhotonBundle { config, tensors },
         imported,
         skipped: Vec::new(),
+        complete: true,
         tokenizer: None,
     })
 }
 
 fn llama_conversion(gguf: &Gguf) -> anyhow::Result<Conversion> {
-    let config = dense_config(gguf, "llama")?;
+    let config = dense_config(gguf, "llama", false)?;
     dense_conversion(gguf, config, "llama")
 }
 
 fn qwen35_conversion(gguf: &Gguf) -> anyhow::Result<Conversion> {
-    let config = dense_config(gguf, "qwen35")?;
-    dense_conversion(gguf, config, "qwen35")
+    let config = dense_config(gguf, "qwen35", true)?;
+    let layers = qwen_attention_layers(gguf);
+    if layers.is_empty() {
+        return dense_conversion(gguf, config, "qwen35");
+    }
+    qwen35_warm_conversion(gguf, config, &layers)
 }
 
 /// Import the tensors a dense decoder shares with PHOTON.
@@ -360,11 +367,12 @@ fn dense_conversion(gguf: &Gguf, config: PhotonConfig, arch: &str) -> anyhow::Re
         bundle: PhotonBundle { config, tensors },
         imported,
         skipped,
+        complete: false,
         tokenizer: None,
     })
 }
 
-fn dense_config(gguf: &Gguf, arch: &str) -> anyhow::Result<PhotonConfig> {
+fn dense_config(gguf: &Gguf, arch: &str, match_source_width: bool) -> anyhow::Result<PhotonConfig> {
     let d_model = gguf
         .meta_usize(&format!("{arch}.embedding_length"))
         .with_context(|| format!("{arch}.embedding_length"))?;
@@ -399,19 +407,35 @@ fn dense_config(gguf: &Gguf, arch: &str) -> anyhow::Result<PhotonConfig> {
     );
     let max_seq_len = context / compression * compression;
 
-    let heads1 = if (c1 * d_model) % n_head == 0 && ((c1 * d_model) / n_head) % 2 == 0 {
-        n_head
+    let (mut level1, mut level2) = if match_source_width {
+        // Keep every hierarchical block at the source model's width so its
+        // transformer weights can be reused.
+        let heads = if d_model % n_head == 0 && (d_model / n_head) % 2 == 0 {
+            n_head
+        } else {
+            1
+        };
+        (
+            LevelConfig::new(c1, d_model, heads, c1, ChunkerKind::Linear),
+            LevelConfig::new(c2, d_model, heads, c2, ChunkerKind::Linear),
+        )
     } else {
-        1
+        let heads1 = if (c1 * d_model) % n_head == 0 && ((c1 * d_model) / n_head) % 2 == 0 {
+            n_head
+        } else {
+            1
+        };
+        let heads2 = if d_model % n_head == 0 && (d_model / n_head) % 2 == 0 {
+            n_head
+        } else {
+            1
+        };
+        (
+            LevelConfig::new(c1, c1 * d_model, heads1, c1, ChunkerKind::Concat),
+            LevelConfig::new(c2, d_model, heads2, c2, ChunkerKind::Linear),
+        )
     };
-    let heads2 = if d_model % n_head == 0 && (d_model / n_head) % 2 == 0 {
-        n_head
-    } else {
-        1
-    };
-    let mut level1 = LevelConfig::new(c1, c1 * d_model, heads1, c1, ChunkerKind::Concat);
     level1.rope_theta = rope_theta;
-    let mut level2 = LevelConfig::new(c2, d_model, heads2, c2, ChunkerKind::Linear);
     level2.rope_theta = rope_theta;
 
     let mut config = PhotonConfig::new(vocab, d_model, max_seq_len, vec![level1, level2]);
@@ -420,6 +444,380 @@ fn dense_config(gguf: &Gguf, arch: &str) -> anyhow::Result<PhotonConfig> {
     }
     config.validate()?;
     Ok(config)
+}
+
+/// Indices of Qwen blocks that carry a full-attention path.
+fn qwen_attention_layers(gguf: &Gguf) -> Vec<usize> {
+    let blocks = gguf.meta_usize("qwen35.block_count").unwrap_or(0);
+    (0..blocks)
+        .filter(|i| {
+            [
+                "attn_q.weight",
+                "attn_k.weight",
+                "attn_v.weight",
+                "attn_output.weight",
+            ]
+            .iter()
+            .all(|suffix| gguf.tensors.contains_key(&format!("blk.{i}.{suffix}")))
+        })
+        .collect()
+}
+
+fn source_tensor(gguf: &Gguf, name: &str) -> anyhow::Result<TensorEntry> {
+    let info = gguf
+        .tensors
+        .get(name)
+        .with_context(|| format!("missing tensor {name}"))?;
+    tensor_entry(gguf, info)
+}
+
+fn zeros_entry(shape: Vec<usize>) -> TensorEntry {
+    let len = shape.iter().product();
+    TensorEntry {
+        shape,
+        data: vec![0.0; len],
+    }
+}
+
+/// Mean of every embedding column.
+fn mean_rows(entry: &TensorEntry) -> Vec<f32> {
+    let [rows, cols] = [entry.shape[0], entry.shape[1]];
+    let mut mean = vec![0.0f32; cols];
+    for row in entry.data.chunks_exact(cols) {
+        for (m, v) in mean.iter_mut().zip(row) {
+            *m += *v;
+        }
+    }
+    let scale = 1.0 / rows.max(1) as f32;
+    for m in &mut mean {
+        *m *= scale;
+    }
+    mean
+}
+
+fn fit_vec(src: &[f32], len: usize) -> Vec<f32> {
+    let mut out = vec![0.0; len];
+    let n = src.len().min(len);
+    out[..n].copy_from_slice(&src[..n]);
+    out
+}
+
+/// Chunker that averages each chunk, `[chunk_len * in_dim, out_dim]`.
+fn average_chunker_entry(chunk_len: usize, in_dim: usize, out_dim: usize) -> TensorEntry {
+    let mut data = vec![0.0f32; chunk_len * in_dim * out_dim];
+    let scale = 1.0 / chunk_len.max(1) as f32;
+    for j in 0..chunk_len {
+        for i in 0..in_dim.min(out_dim) {
+            data[(j * in_dim + i) * out_dim + i] = scale;
+        }
+    }
+    TensorEntry {
+        shape: vec![chunk_len * in_dim, out_dim],
+        data,
+    }
+}
+
+/// Converter that copies the latent into each prefix slot.
+fn converter_entry(hidden: usize, rank: usize, out_dim: usize) -> TensorEntry {
+    let cols = rank * out_dim;
+    let mut data = vec![0.0f32; hidden * cols];
+    for r in 0..rank {
+        for i in 0..hidden.min(out_dim) {
+            data[i * cols + r * out_dim + i] = 1.0;
+        }
+    }
+    TensorEntry {
+        shape: vec![hidden, cols],
+        data,
+    }
+}
+
+fn identity_entry(dim: usize) -> TensorEntry {
+    let mut data = vec![0.0f32; dim * dim];
+    for i in 0..dim {
+        data[i * dim + i] = 1.0;
+    }
+    TensorEntry {
+        shape: vec![dim, dim],
+        data,
+    }
+}
+
+/// Best-effort warm start for a Qwen3.5 dense decoder.
+///
+/// Norms and the SwiGLU feed-forward map directly (the FFN is zero-padded to
+/// PHOTON's width, which preserves its function). Attention is adapted
+/// head-by-head: Qwen's interleaved q/gate projection keeps only the q half,
+/// and GQA key/value heads are repeated to PHOTON's head count. The chunker,
+/// converter and output projection have no source counterpart and get
+/// structured averaging/copy initializers. This is an initialization, not a
+/// trained PHOTON checkpoint.
+fn qwen35_warm_conversion(
+    gguf: &Gguf,
+    config: PhotonConfig,
+    layers: &[usize],
+) -> anyhow::Result<Conversion> {
+    let mut tensors = BTreeMap::new();
+    let mut consumed = Vec::new();
+
+    let embed = source_tensor(gguf, names::TOKEN_EMBED)?;
+    ensure!(
+        embed.shape == [config.vocab, config.d_model],
+        "qwen35: token_embd.weight expected [{}, {}], got {:?}",
+        config.vocab,
+        config.d_model,
+        embed.shape
+    );
+    let mean = mean_rows(&embed);
+    tensors.insert(names::LM_HEAD_WEIGHT.to_string(), transpose_2d(&embed)?);
+    tensors.insert(
+        names::LM_HEAD_BIAS.to_string(),
+        zeros_entry(vec![config.vocab]),
+    );
+    tensors.insert(names::TOKEN_EMBED.to_string(), embed);
+    consumed.push(names::TOKEN_EMBED.to_string());
+
+    let mut slot = 0usize;
+    for l in 1..=config.levels() {
+        let cfg = config.levels[l - 1].clone();
+        let prev = config.input_hidden(l);
+
+        tensors.insert(
+            names::start(l),
+            TensorEntry {
+                shape: vec![cfg.hidden],
+                data: fit_vec(&mean, cfg.hidden),
+            },
+        );
+
+        if cfg.chunker == ChunkerKind::Linear {
+            tensors.insert(
+                names::enc_chunker_weight(l),
+                average_chunker_entry(cfg.chunk_len, prev, cfg.hidden),
+            );
+            tensors.insert(names::enc_chunker_bias(l), zeros_entry(vec![cfg.hidden]));
+        }
+
+        for b in 0..cfg.encoder_layers {
+            let layer = layers[slot % layers.len()];
+            slot += 1;
+            map_qwen_block(
+                gguf,
+                layer,
+                &names::block(l, "enc", b),
+                cfg.hidden,
+                cfg.ffn_hidden(),
+                cfg.heads,
+                &mut tensors,
+                &mut consumed,
+            )?;
+        }
+
+        tensors.insert(
+            names::dec_converter_weight(l),
+            converter_entry(cfg.hidden, cfg.converter_rank, prev),
+        );
+        tensors.insert(
+            names::dec_converter_bias(l),
+            zeros_entry(vec![cfg.converter_rank * prev]),
+        );
+
+        for b in 0..cfg.decoder_layers {
+            let layer = layers[slot % layers.len()];
+            slot += 1;
+            map_qwen_block(
+                gguf,
+                layer,
+                &names::block(l, "dec", b),
+                prev,
+                cfg.ffn_mult * prev,
+                cfg.heads,
+                &mut tensors,
+                &mut consumed,
+            )?;
+        }
+
+        tensors.insert(names::dec_out_proj_weight(l), identity_entry(prev));
+        tensors.insert(names::dec_out_proj_bias(l), zeros_entry(vec![prev]));
+    }
+
+    let imported = tensors.keys().cloned().collect();
+    let skipped = gguf
+        .tensors
+        .keys()
+        .filter(|name| !consumed.contains(name))
+        .cloned()
+        .collect();
+    Ok(Conversion {
+        bundle: PhotonBundle { config, tensors },
+        imported,
+        skipped,
+        complete: true,
+        tokenizer: None,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn map_qwen_block(
+    gguf: &Gguf,
+    layer: usize,
+    prefix: &str,
+    dim: usize,
+    ffn: usize,
+    heads: usize,
+    tensors: &mut BTreeMap<String, TensorEntry>,
+    consumed: &mut Vec<String>,
+) -> anyhow::Result<()> {
+    ensure!(dim % heads == 0, "heads must divide the block width");
+    let head_dim = dim / heads;
+    let mut source = |suffix: &str| {
+        let name = format!("blk.{layer}.{suffix}");
+        consumed.push(name.clone());
+        source_tensor(gguf, &name)
+    };
+
+    let attn_norm = source("attn_norm.weight")?;
+    ensure!(
+        attn_norm.shape == [dim],
+        "attn_norm shape {:?}",
+        attn_norm.shape
+    );
+    tensors.insert(format!("{prefix}.attn_norm.gamma"), attn_norm);
+
+    let q = source("attn_q.weight")?;
+    let k = source("attn_k.weight")?;
+    let v = source("attn_v.weight")?;
+    let out = source("attn_output.weight")?;
+    ensure!(
+        q.shape.len() == 2 && q.shape[1] == dim,
+        "attn_q shape {:?}",
+        q.shape
+    );
+    ensure!(
+        k.shape.len() == 2 && k.shape[1] == dim,
+        "attn_k shape {:?}",
+        k.shape
+    );
+    ensure!(v.shape == k.shape, "attn_v shape {:?}", v.shape);
+    ensure!(out.shape[0] == dim, "attn_output shape {:?}", out.shape);
+
+    let src_kv_heads = gguf
+        .meta_usize("qwen35.attention.head_count_kv")
+        .unwrap_or(1)
+        .max(1);
+    let src_head_dim = k.shape[0] / src_kv_heads;
+    ensure!(src_head_dim > 0, "cannot infer the source head width");
+    let src_heads = q.shape[0] / (2 * src_head_dim);
+    ensure!(src_heads > 0, "cannot infer the source head count");
+
+    let qkv_cols = 3 * dim;
+    let mut qkv = vec![0.0f32; dim * qkv_cols];
+    for i in 0..dim {
+        for h in 0..heads {
+            let src_q_head = h % src_heads;
+            let src_kv_head = (h * src_kv_heads / heads).min(src_kv_heads - 1);
+            for d in 0..head_dim.min(src_head_dim) {
+                // Qwen interleaves q and gate per head.
+                let q_row = src_q_head * (2 * src_head_dim) + d;
+                qkv[i * qkv_cols + h * head_dim + d] = q.data[q_row * dim + i];
+                let k_col = dim + h * head_dim + d;
+                qkv[i * qkv_cols + k_col] = k.data[(src_kv_head * src_head_dim + d) * dim + i];
+                let v_col = 2 * dim + h * head_dim + d;
+                qkv[i * qkv_cols + v_col] = v.data[(src_kv_head * src_head_dim + d) * dim + i];
+            }
+        }
+    }
+    tensors.insert(
+        format!("{prefix}.attn.qkv.weight"),
+        TensorEntry {
+            shape: vec![dim, qkv_cols],
+            data: qkv,
+        },
+    );
+    tensors.insert(
+        format!("{prefix}.attn.qkv.bias"),
+        zeros_entry(vec![qkv_cols]),
+    );
+
+    let src_ctx = out.shape[1];
+    let mut out_data = vec![0.0f32; dim * dim];
+    for h in 0..heads {
+        let src_q_head = h % src_heads;
+        for d in 0..head_dim.min(src_head_dim) {
+            let src_col = src_q_head * src_head_dim + d;
+            let dst_row = h * head_dim + d;
+            for o in 0..dim {
+                out_data[dst_row * dim + o] = out.data[o * src_ctx + src_col];
+            }
+        }
+    }
+    tensors.insert(
+        format!("{prefix}.attn.out.weight"),
+        TensorEntry {
+            shape: vec![dim, dim],
+            data: out_data,
+        },
+    );
+    tensors.insert(format!("{prefix}.attn.out.bias"), zeros_entry(vec![dim]));
+
+    let ffn_norm = source("post_attention_norm.weight")?;
+    ensure!(
+        ffn_norm.shape == [dim],
+        "ffn norm shape {:?}",
+        ffn_norm.shape
+    );
+    tensors.insert(format!("{prefix}.ffn_norm.gamma"), ffn_norm);
+
+    let gate = source("ffn_gate.weight")?;
+    let up = source("ffn_up.weight")?;
+    let down = source("ffn_down.weight")?;
+    ensure!(
+        gate.shape.len() == 2 && gate.shape[1] == dim,
+        "ffn_gate shape {:?}",
+        gate.shape
+    );
+    ensure!(up.shape == gate.shape, "ffn_up shape {:?}", up.shape);
+    ensure!(
+        down.shape.len() == 2 && down.shape[0] == dim && down.shape[1] == gate.shape[0],
+        "ffn_down shape {:?}",
+        down.shape
+    );
+    let src_ffn = gate.shape[0];
+    let mut gate_data = vec![0.0f32; dim * ffn];
+    let mut up_data = vec![0.0f32; dim * ffn];
+    let mut down_data = vec![0.0f32; ffn * dim];
+    for i in 0..dim {
+        for j in 0..ffn.min(src_ffn) {
+            gate_data[i * ffn + j] = gate.data[j * dim + i];
+            up_data[i * ffn + j] = up.data[j * dim + i];
+            down_data[j * dim + i] = down.data[i * src_ffn + j];
+        }
+    }
+    tensors.insert(
+        format!("{prefix}.ffn.gate.weight"),
+        TensorEntry {
+            shape: vec![dim, ffn],
+            data: gate_data,
+        },
+    );
+    tensors.insert(format!("{prefix}.ffn.gate.bias"), zeros_entry(vec![ffn]));
+    tensors.insert(
+        format!("{prefix}.ffn.up.weight"),
+        TensorEntry {
+            shape: vec![dim, ffn],
+            data: up_data,
+        },
+    );
+    tensors.insert(format!("{prefix}.ffn.up.bias"), zeros_entry(vec![ffn]));
+    tensors.insert(
+        format!("{prefix}.ffn.down.weight"),
+        TensorEntry {
+            shape: vec![ffn, dim],
+            data: down_data,
+        },
+    );
+    tensors.insert(format!("{prefix}.ffn.down.bias"), zeros_entry(vec![dim]));
+    Ok(())
 }
 
 fn tensor_entry(gguf: &Gguf, info: &model_loader::TensorInfo) -> anyhow::Result<TensorEntry> {
@@ -870,6 +1268,78 @@ mod tests {
                 assert_eq!(head.data[r * 5 + c], embed[c * 4 + r]);
             }
         }
+    }
+
+    #[test]
+    fn qwen35_warm_start_fills_every_photon_tensor() {
+        let mut b = GgufBuilder::new();
+        b.meta_str("general.architecture", "qwen35");
+        b.meta_u32("qwen35.embedding_length", 4);
+        b.meta_u32("qwen35.attention.head_count", 2);
+        b.meta_u32("qwen35.attention.head_count_kv", 1);
+        b.meta_u32("qwen35.block_count", 1);
+        b.meta_u32("qwen35.context_length", 32);
+        b.meta_f32("qwen35.rope.freq_base", 10_000.0);
+        b.meta_f32("qwen35.attention.layer_norm_rms_epsilon", 1e-6);
+
+        let embed: Vec<f32> = (0..20).map(|i| i as f32 / 20.0).collect();
+        b.tensor_f32("token_embd.weight", &[5, 4], &embed);
+        b.tensor_f32("output_norm.weight", &[4], &[1.0; 4]);
+
+        b.tensor_f32("blk.0.attn_norm.weight", &[4], &[1.0; 4]);
+        b.tensor_f32("blk.0.post_attention_norm.weight", &[4], &[1.0; 4]);
+        b.tensor_f32(
+            "blk.0.attn_q.weight",
+            &[8, 4],
+            &(0..32).map(|i| i as f32 / 32.0).collect::<Vec<_>>(),
+        );
+        b.tensor_f32(
+            "blk.0.attn_k.weight",
+            &[2, 4],
+            &(0..8).map(|i| i as f32 / 8.0).collect::<Vec<_>>(),
+        );
+        b.tensor_f32(
+            "blk.0.attn_v.weight",
+            &[2, 4],
+            &(0..8).map(|i| -(i as f32) / 8.0).collect::<Vec<_>>(),
+        );
+        b.tensor_f32(
+            "blk.0.attn_output.weight",
+            &[4, 4],
+            &(0..16).map(|i| i as f32 / 16.0).collect::<Vec<_>>(),
+        );
+        b.tensor_f32(
+            "blk.0.ffn_gate.weight",
+            &[8, 4],
+            &(0..32).map(|i| i as f32 / 32.0).collect::<Vec<_>>(),
+        );
+        b.tensor_f32(
+            "blk.0.ffn_up.weight",
+            &[8, 4],
+            &(0..32).map(|i| -(i as f32) / 32.0).collect::<Vec<_>>(),
+        );
+        b.tensor_f32(
+            "blk.0.ffn_down.weight",
+            &[4, 8],
+            &(0..32).map(|i| i as f32 / 64.0).collect::<Vec<_>>(),
+        );
+
+        let gguf = Gguf::from_bytes(b.build()).unwrap();
+        let conversion = convert_gguf(&gguf).unwrap();
+        assert!(conversion.complete);
+
+        let device = Device::flex();
+        let expected = Photon::new(conversion.bundle.config.clone(), &device).to_bundle();
+        assert_eq!(conversion.bundle.tensors.len(), expected.tensors.len());
+        for name in expected.tensors.keys() {
+            assert!(
+                conversion.bundle.tensors.contains_key(name),
+                "missing {name}"
+            );
+        }
+
+        let loaded = Photon::from_bundle(&conversion.bundle, &device).unwrap();
+        assert_eq!(loaded.embed.dims(), [5, 4]);
     }
 
     #[test]

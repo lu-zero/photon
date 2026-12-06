@@ -283,11 +283,19 @@ Implemented:
 - Dense decoder GGUFs (`llama`, `qwen35`) are imported partially: the token
   embedding is copied and the tied or explicit output head is transposed to
   `[d_model, vocab]`. GGUF tokenizer metadata is exported next to the bundle.
+- `qwen35` can additionally warm-start a complete PHOTON bundle. Its
+  hierarchical blocks reuse Qwen full-attention layers: RMSNorm scales and the
+  SwiGLU FFN map directly (the FFN is zero-padded, preserving its function),
+  while attention is adapted head-by-head (q/gate split, GQA key/value heads
+  repeated). Chunkers average their chunk, converters copy the latent into each
+  prefix slot, and decoder output projections start as identity. This is an
+  initialization, not a trained PHOTON checkpoint.
 - The round-trip test builds a tiny PHOTON GGUF in memory, converts it, checks
   every tensor, loads it into a `Photon`, and re-exports an identical bundle.
-- Real-weight smoke test: `Qwen3.5-0.8B-Q4_K_M.gguf` converts to a 1.9 GB
-  binary bundle (2 imported tensors, 319 skipped) and loads in the burn-vllm
-  `photon-bridge` for a 16-token forward pass.
+- Real-weight smoke tests with `Qwen3.5-0.8B-Q4_K_M.gguf`: the embedding/head
+  only bundle is 1.9 GB (2 imported tensors, 319 skipped); the warm-started
+  bundle is 2.3 GB with all 65 PHOTON tensors (283 source tensors skipped) and
+  loads strictly in the burn-vllm `photon-bridge` for a 16-token forward pass.
 
 The PHOTON GGUF schema:
 
