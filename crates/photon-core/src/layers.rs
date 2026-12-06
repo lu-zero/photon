@@ -92,15 +92,30 @@ pub struct RotaryEmbedding {
     cos: Tensor<2>,
     sin: Tensor<2>,
     head_dim: usize,
+    rotary_dim: usize,
 }
 
 impl RotaryEmbedding {
     /// Precompute `cos`/`sin` tables of shape `[max_seq, head_dim / 2]`.
     pub fn new(head_dim: usize, max_seq: usize, theta: f32, device: &Device) -> Self {
-        assert!(head_dim % 2 == 0, "RoPE needs an even head_dim");
-        let half = head_dim / 2;
+        Self::with_rotary_dim(head_dim, head_dim, max_seq, theta, device)
+    }
+
+    /// Precompute tables for rotating only the first `rotary_dim` dimensions.
+    pub fn with_rotary_dim(
+        head_dim: usize,
+        rotary_dim: usize,
+        max_seq: usize,
+        theta: f32,
+        device: &Device,
+    ) -> Self {
+        assert!(
+            rotary_dim > 0 && rotary_dim <= head_dim && rotary_dim % 2 == 0,
+            "RoPE needs an even rotary_dim in 1..=head_dim"
+        );
+        let half = rotary_dim / 2;
         let inv_freq: Vec<f32> = (0..half)
-            .map(|i| 1.0 / theta.powf(2.0 * i as f32 / head_dim as f32))
+            .map(|i| 1.0 / theta.powf(2.0 * i as f32 / rotary_dim as f32))
             .collect();
         let mut cos = Vec::with_capacity(max_seq * half);
         let mut sin = Vec::with_capacity(max_seq * half);
@@ -115,6 +130,7 @@ impl RotaryEmbedding {
             cos: Tensor::<2>::from_data(TensorData::new(cos, [max_seq, half]), device),
             sin: Tensor::<2>::from_data(TensorData::new(sin, [max_seq, half]), device),
             head_dim,
+            rotary_dim,
         }
     }
 
@@ -122,7 +138,16 @@ impl RotaryEmbedding {
     pub fn apply(&self, x: Tensor<3>, offset: usize) -> Tensor<3> {
         let [heads, seq, head_dim] = x.dims();
         assert_eq!(head_dim, self.head_dim, "RoPE head_dim mismatch");
-        let half = head_dim / 2;
+        if self.rotary_dim == head_dim {
+            return self.rotate(x, offset, heads, seq);
+        }
+        let rotated = x.clone().narrow(2, 0, self.rotary_dim);
+        let tail = x.narrow(2, self.rotary_dim, head_dim - self.rotary_dim);
+        Tensor::cat(vec![self.rotate(rotated, offset, heads, seq), tail], 2)
+    }
+
+    fn rotate(&self, x: Tensor<3>, offset: usize, heads: usize, seq: usize) -> Tensor<3> {
+        let half = self.rotary_dim / 2;
         let x = x.reshape([heads, seq, half, 2]);
         let x_even = x.clone().narrow(3, 0, 1);
         let x_odd = x.narrow(3, 1, 1);
@@ -141,7 +166,7 @@ impl RotaryEmbedding {
             .mul(cos.clone())
             .sub(x_odd.clone().mul(sin.clone()));
         let odd = x_even.mul(sin).add(x_odd.mul(cos));
-        Tensor::cat(vec![even, odd], 3).reshape([heads, seq, head_dim])
+        Tensor::cat(vec![even, odd], 3).reshape([heads, seq, self.rotary_dim])
     }
 }
 
@@ -179,6 +204,23 @@ mod tests {
         let nx: f32 = xs.iter().map(|v| v * v).sum();
         let ny: f32 = ys.iter().map(|v| v * v).sum();
         assert!((nx - ny).abs() < 1e-4, "{nx} vs {ny}");
+    }
+
+    #[test]
+    fn partial_rope_leaves_the_tail_unchanged() {
+        let device = crate::test_device();
+        let rope = RotaryEmbedding::with_rotary_dim(4, 2, 8, 10_000.0, &device);
+        let x = Tensor::<3>::from_floats([[[1.0, 2.0, 3.0, 4.0], [0.5, -1.0, 0.0, 2.0]]], &device);
+        let y = rope.apply(x.clone(), 1);
+        let xs: Vec<f32> = x.into_data().try_to_vec().unwrap();
+        let ys: Vec<f32> = y.into_data().try_to_vec().unwrap();
+        for pos in 0..2 {
+            for d in 2..4 {
+                let i = pos * 4 + d;
+                assert_eq!(xs[i], ys[i], "position {pos} dim {d}");
+            }
+        }
+        assert_ne!(xs[0], ys[0]);
     }
 
     #[test]

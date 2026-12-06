@@ -94,24 +94,59 @@ pub fn block_causal_mask(chunks: usize, chunk_len: usize, device: &Device) -> Te
 }
 
 /// Standard multi-head self-attention with a causal mask.
+///
+/// Supports grouped-query attention: `heads` query heads share `kv_heads`
+/// key/value heads, and every head is `head_dim` wide. Plain MHA is the case
+/// `kv_heads == heads` and `heads * head_dim == dim`.
 #[derive(Debug, Clone)]
 pub struct MultiHeadAttention {
     pub qkv: Linear,
     pub out: Linear,
     pub heads: usize,
+    pub kv_heads: usize,
     pub head_dim: usize,
 }
 
 impl MultiHeadAttention {
-    /// Build the fused QKV and output projections.
+    /// Build the fused QKV and output projections for plain MHA.
     pub fn new(dim: usize, heads: usize, device: &Device) -> Self {
         assert!(dim % heads == 0, "dim must be divisible by heads");
+        Self::with_gqa(dim, heads, heads, dim / heads, device)
+    }
+
+    /// Build attention with grouped key/value heads.
+    pub fn with_gqa(
+        dim: usize,
+        heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        device: &Device,
+    ) -> Self {
+        assert!(heads > 0 && kv_heads > 0, "heads must be non-zero");
+        assert!(
+            heads % kv_heads == 0,
+            "query heads must be divisible by key/value heads"
+        );
+        assert!(head_dim > 0, "head_dim must be non-zero");
+        let q_dim = heads * head_dim;
+        let kv_dim = kv_heads * head_dim;
         Self {
-            qkv: Linear::new(dim, 3 * dim, device),
-            out: Linear::new(dim, dim, device),
+            qkv: Linear::new(dim, q_dim + 2 * kv_dim, device),
+            out: Linear::new(q_dim, dim, device),
             heads,
-            head_dim: dim / heads,
+            kv_heads,
+            head_dim,
         }
+    }
+
+    /// Total width of the query projection.
+    pub fn q_dim(&self) -> usize {
+        self.heads * self.head_dim
+    }
+
+    /// Total width of one key or value projection.
+    pub fn kv_dim(&self) -> usize {
+        self.kv_heads * self.head_dim
     }
 
     /// Apply causal self-attention to `[seq, dim]`.
@@ -131,40 +166,56 @@ impl MultiHeadAttention {
         cache: &mut KvCache,
     ) -> Tensor<2> {
         let device = x.device();
-        let [seq, dim] = x.dims();
+        let [seq, _dim] = x.dims();
         assert_eq!(
             cache.len(),
             rope_offset,
             "RoPE offset must match the cached length"
         );
+        let q_dim = self.q_dim();
+        let kv_dim = self.kv_dim();
         let qkv = self.qkv.forward(x);
-        let q = qkv.clone().narrow(1, 0, dim);
-        let k = qkv.clone().narrow(1, dim, dim);
-        let v = qkv.narrow(1, 2 * dim, dim);
+        let q = qkv.clone().narrow(1, 0, q_dim);
+        let k = qkv.clone().narrow(1, q_dim, kv_dim);
+        let v = qkv.narrow(1, q_dim + kv_dim, kv_dim);
 
         let heads = self.heads;
+        let kv_heads = self.kv_heads;
         let head_dim = self.head_dim;
         let q = rope.apply(
             q.reshape([seq, heads, head_dim]).swap_dims(0, 1),
             rope_offset,
         );
         let k = rope.apply(
-            k.reshape([seq, heads, head_dim]).swap_dims(0, 1),
+            k.reshape([seq, kv_heads, head_dim]).swap_dims(0, 1),
             rope_offset,
         );
-        let v = v.reshape([seq, heads, head_dim]).swap_dims(0, 1);
+        let v = v.reshape([seq, kv_heads, head_dim]).swap_dims(0, 1);
 
         cache.append(k, v);
         let total = cache.len();
         let k_all = cache.keys().clone();
         let v_all = cache.values().clone();
 
+        let group = heads / kv_heads;
+        let (k_all, v_all) = if group == 1 {
+            (k_all, v_all)
+        } else {
+            let repeat = |t: Tensor<3>| {
+                let [kv, total, hd] = t.dims();
+                t.reshape([kv, 1, total, hd])
+                    .repeat_dim(1, group)
+                    .reshape([heads, total, hd])
+            };
+            (repeat(k_all), repeat(v_all))
+        };
+
         let scale = (head_dim as f32).sqrt();
         let scores = q.matmul(k_all.swap_dims(1, 2)).div_scalar(scale);
         let scores = scores.add(causal_mask_offset(seq, total, rope_offset, &device));
         let weights = activation::softmax(scores, 2);
         let context = weights.matmul(v_all);
-        let merged = context.swap_dims(0, 1).reshape([seq, dim]);
+        let merged = context.swap_dims(0, 1).reshape([seq, q_dim]);
         self.out.forward(merged)
     }
 }
@@ -245,6 +296,29 @@ mod tests {
                     "future token changed output at position {pos}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn gqa_cached_attention_matches_full_recompute() {
+        let device = crate::test_device();
+        let attn = MultiHeadAttention::with_gqa(8, 4, 2, 2, &device);
+        let rope = RotaryEmbedding::new(2, 16, 10_000.0, &device);
+        let x = Tensor::<2>::from_data(
+            TensorData::new(
+                (0..40).map(|i| (i as f32 * 0.17).cos()).collect::<Vec<_>>(),
+                [5, 8],
+            ),
+            &device,
+        );
+        let full = to_vec(attn.forward(x.clone(), &rope, 0));
+
+        let mut cache = KvCache::new();
+        let first = attn.forward_cached(x.clone().narrow(0, 0, 2), &rope, 0, &mut cache);
+        let second = attn.forward_cached(x.narrow(0, 2, 3), &rope, 2, &mut cache);
+        let incremental = [to_vec(first), to_vec(second)].concat();
+        for (a, b) in full.iter().zip(&incremental) {
+            assert!((a - b).abs() < 1e-5, "{a} vs {b}");
         }
     }
 

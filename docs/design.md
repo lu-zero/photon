@@ -286,10 +286,11 @@ Implemented:
 - `qwen35` can additionally warm-start a complete PHOTON bundle. Its
   hierarchical blocks reuse Qwen full-attention layers: RMSNorm scales and the
   SwiGLU FFN map directly (the FFN is zero-padded, preserving its function),
-  while attention is adapted head-by-head (q/gate split, GQA key/value heads
-  repeated). Chunkers average their chunk, converters copy the latent into each
-  prefix slot, and decoder output projections start as identity. This is an
-  initialization, not a trained PHOTON checkpoint.
+  while attention keeps Qwen's grouped-query layout and partial RoPE (the
+  interleaved q/gate projection contributes only its q half). Chunkers average
+  their chunk, converters copy the latent into each prefix slot, and decoder
+  output projections start as identity. This is an initialization, not a
+  trained PHOTON checkpoint.
 - The round-trip test builds a tiny PHOTON GGUF in memory, converts it, checks
   every tensor, loads it into a `Photon`, and re-exports an identical bundle.
 - Real-weight smoke tests with `Qwen3.5-0.8B-Q4_K_M.gguf`: the embedding/head
@@ -301,15 +302,15 @@ The PHOTON GGUF schema:
 
 - `general.architecture = "photon"`,
 - `photon.{vocab_size,d_model,max_seq_len,recursive_weight,norm_eps,level_count}`
-  and per level `photon.level.{l}.{chunk_len,hidden,heads,converter_rank,
-  encoder_layers,decoder_layers,ffn_mult,chunker,rope_theta}`,
+  and per level `photon.level.{l}.{chunk_len,hidden,heads,kv_heads,head_dim,
+  rope_dim,converter_rank,encoder_layers,decoder_layers,ffn_mult,chunker,
+  rope_theta}` (`kv_heads`, `head_dim` and `rope_dim` are optional),
 - tensor names from `photon_core::bundle::names` (`token_embd.weight`,
   `lm_head.*`, `level.{l}.enc.*`, `level.{l}.dec.*`).
 
-Not yet done: a semantic mapping from a dense decoder's layers into PHOTON's
-hierarchical encoder/decoder (only the embedding and output head have direct
-counterparts), and support for further GGUF architectures beyond `photon`,
-`llama` and `qwen35`.
+Not yet done: using every source layer (the warm start maps four Qwen
+full-attention layers), QK normalization, and support for further GGUF
+architectures beyond `photon`, `llama` and `qwen35`.
 
 ## 9. Decisions and open questions
 
@@ -326,6 +327,9 @@ Decisions made in this draft:
   (shifted stream with a learned start), as in the text.
 - **Contiguous chunks.** `I_g^(l)` are contiguous blocks; no padding inside a
   chunk.
+- **Optional GQA and partial RoPE.** `LevelConfig` can override `kv_heads`,
+  `head_dim` and `rope_dim` for importing real decoders. Their defaults
+  reproduce the paper's uniform multi-head attention and full-width RoPE.
 
 Open questions from the paper:
 

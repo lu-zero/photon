@@ -70,19 +70,34 @@ impl LocalContextDecoder {
         norm_eps: f64,
         device: &Device,
     ) -> Self {
+        let head_dim = cfg.head_dim_for(out_dim);
+        assert!(head_dim > 0, "head width must be non-zero");
         let blocks = (0..cfg.decoder_layers)
             .map(|_| {
-                TransformerBlock::new(out_dim, cfg.heads, cfg.ffn_mult * out_dim, norm_eps, device)
+                TransformerBlock::with_gqa(
+                    out_dim,
+                    cfg.heads,
+                    cfg.kv_heads(),
+                    head_dim,
+                    cfg.ffn_mult * out_dim,
+                    norm_eps,
+                    device,
+                )
             })
             .collect();
-        assert_eq!(out_dim % cfg.heads, 0, "heads must divide the level width");
         Self {
             rank: cfg.converter_rank,
             chunk_len: cfg.chunk_len,
             dim: out_dim,
             blocks,
             out_proj: Linear::new(out_dim, out_dim, device),
-            rope: RotaryEmbedding::new(out_dim / cfg.heads, max_seq, cfg.rope_theta, device),
+            rope: RotaryEmbedding::with_rotary_dim(
+                head_dim,
+                cfg.rope_dim_for(head_dim),
+                max_seq,
+                cfg.rope_theta,
+                device,
+            ),
         }
     }
 

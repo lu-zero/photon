@@ -236,6 +236,8 @@ fn load_block(
     dim: usize,
     ffn: usize,
     heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
     eps: f64,
     device: &Device,
 ) -> Result<TransformerBlock, BundleError> {
@@ -245,20 +247,22 @@ fn load_block(
     let need1 = |name: String, expected: [usize; 1]| -> Result<Tensor<1>, BundleError> {
         get_optional(map, &name, expected, device)?.ok_or(BundleError::Missing(name))
     };
-    assert_eq!(dim % heads, 0, "heads must divide the block width");
-    let mut block = TransformerBlock::new(dim, heads, ffn, eps, device);
-    block.attn.heads = heads;
-    block.attn.head_dim = dim / heads;
+    let q_dim = heads * head_dim;
+    let kv_dim = kv_heads * head_dim;
+    let mut block = TransformerBlock::with_gqa(dim, heads, kv_heads, head_dim, ffn, eps, device);
     block.attn_norm = crate::layers::RmsNorm {
         gamma: need1(format!("{prefix}.attn_norm.gamma"), [dim])?,
         eps,
     };
     block.attn.qkv = crate::layers::Linear::from_parts(
-        need2(format!("{prefix}.attn.qkv.weight"), [dim, 3 * dim])?,
-        need1(format!("{prefix}.attn.qkv.bias"), [3 * dim])?,
+        need2(
+            format!("{prefix}.attn.qkv.weight"),
+            [dim, q_dim + 2 * kv_dim],
+        )?,
+        need1(format!("{prefix}.attn.qkv.bias"), [q_dim + 2 * kv_dim])?,
     );
     block.attn.out = crate::layers::Linear::from_parts(
-        need2(format!("{prefix}.attn.out.weight"), [dim, dim])?,
+        need2(format!("{prefix}.attn.out.weight"), [q_dim, dim])?,
         need1(format!("{prefix}.attn.out.bias"), [dim])?,
     );
     block.ffn_norm = crate::layers::RmsNorm {
@@ -418,6 +422,8 @@ impl Photon {
                         dim,
                         ffn,
                         cfg.heads,
+                        cfg.kv_heads(),
+                        cfg.head_dim_for(dim),
                         model.config.norm_eps,
                         device,
                     )?;
@@ -450,6 +456,8 @@ impl Photon {
                         dim,
                         ffn,
                         cfg.heads,
+                        cfg.kv_heads(),
+                        cfg.head_dim_for(dim),
                         model.config.norm_eps,
                         device,
                     )?;

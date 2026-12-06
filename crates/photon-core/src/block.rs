@@ -17,11 +17,24 @@ pub struct TransformerBlock {
 }
 
 impl TransformerBlock {
-    /// Build a block of width `dim`.
+    /// Build a block of width `dim` with plain multi-head attention.
     pub fn new(dim: usize, heads: usize, ffn_hidden: usize, eps: f64, device: &Device) -> Self {
+        Self::with_gqa(dim, heads, heads, dim / heads, ffn_hidden, eps, device)
+    }
+
+    /// Build a block with grouped-query attention and an explicit head width.
+    pub fn with_gqa(
+        dim: usize,
+        heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        ffn_hidden: usize,
+        eps: f64,
+        device: &Device,
+    ) -> Self {
         Self {
             attn_norm: RmsNorm::new(dim, eps, device),
-            attn: MultiHeadAttention::new(dim, heads, device),
+            attn: MultiHeadAttention::with_gqa(dim, heads, kv_heads, head_dim, device),
             ffn_norm: RmsNorm::new(dim, eps, device),
             ffn: FeedForward::new(dim, ffn_hidden, device),
         }

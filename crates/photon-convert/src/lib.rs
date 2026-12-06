@@ -48,6 +48,9 @@ pub mod schema {
         "chunk_len",
         "hidden",
         "heads",
+        "kv_heads",
+        "head_dim",
+        "rope_dim",
         "converter_rank",
         "encoder_layers",
         "decoder_layers",
@@ -186,6 +189,9 @@ pub fn config_from_gguf(gguf: &Gguf) -> anyhow::Result<PhotonConfig> {
         level.decoder_layers = gguf.meta_usize(&field("decoder_layers"))?;
         level.ffn_mult = gguf.meta_usize(&field("ffn_mult"))?;
         level.rope_theta = gguf.meta_f64(&field("rope_theta"))? as f32;
+        level.kv_heads = gguf.meta_usize(&field("kv_heads")).ok();
+        level.qk_head_dim = gguf.meta_usize(&field("head_dim")).ok();
+        level.rope_dim = gguf.meta_usize(&field("rope_dim")).ok();
         levels.push(level);
     }
 
@@ -438,6 +444,23 @@ fn dense_config(gguf: &Gguf, arch: &str, match_source_width: bool) -> anyhow::Re
     level1.rope_theta = rope_theta;
     level2.rope_theta = rope_theta;
 
+    if match_source_width {
+        let kv_heads = gguf
+            .meta_usize(&format!("{arch}.attention.head_count_kv"))
+            .ok();
+        let head_dim = gguf
+            .meta_usize(&format!("{arch}.attention.key_length"))
+            .ok();
+        let rope_dim = gguf
+            .meta_usize(&format!("{arch}.rope.dimension_count"))
+            .ok();
+        for level in [&mut level1, &mut level2] {
+            level.kv_heads = kv_heads;
+            level.qk_head_dim = head_dim;
+            level.rope_dim = rope_dim;
+        }
+    }
+
     let mut config = PhotonConfig::new(vocab, d_model, max_seq_len, vec![level1, level2]);
     if let Ok(eps) = gguf.meta_f64(&format!("{arch}.attention.layer_norm_rms_epsilon")) {
         config.norm_eps = eps;
@@ -608,6 +631,8 @@ fn qwen35_warm_conversion(
                 cfg.hidden,
                 cfg.ffn_hidden(),
                 cfg.heads,
+                cfg.kv_heads(),
+                cfg.head_dim_for(cfg.hidden),
                 &mut tensors,
                 &mut consumed,
             )?;
@@ -632,6 +657,8 @@ fn qwen35_warm_conversion(
                 prev,
                 cfg.ffn_mult * prev,
                 cfg.heads,
+                cfg.kv_heads(),
+                cfg.head_dim_for(prev),
                 &mut tensors,
                 &mut consumed,
             )?;
@@ -664,12 +691,18 @@ fn map_qwen_block(
     prefix: &str,
     dim: usize,
     ffn: usize,
-    heads: usize,
+    q_heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
     tensors: &mut BTreeMap<String, TensorEntry>,
     consumed: &mut Vec<String>,
 ) -> anyhow::Result<()> {
-    ensure!(dim % heads == 0, "heads must divide the block width");
-    let head_dim = dim / heads;
+    ensure!(
+        q_heads > 0 && kv_heads > 0 && q_heads % kv_heads == 0,
+        "invalid query/key-value head counts"
+    );
+    let q_dim = q_heads * head_dim;
+    let kv_dim = kv_heads * head_dim;
     let mut source = |suffix: &str| {
         let name = format!("blk.{layer}.{suffix}");
         consumed.push(name.clone());
@@ -710,20 +743,25 @@ fn map_qwen_block(
     let src_heads = q.shape[0] / (2 * src_head_dim);
     ensure!(src_heads > 0, "cannot infer the source head count");
 
-    let qkv_cols = 3 * dim;
+    let qkv_cols = q_dim + 2 * kv_dim;
     let mut qkv = vec![0.0f32; dim * qkv_cols];
     for i in 0..dim {
-        for h in 0..heads {
+        for h in 0..q_heads {
             let src_q_head = h % src_heads;
-            let src_kv_head = (h * src_kv_heads / heads).min(src_kv_heads - 1);
             for d in 0..head_dim.min(src_head_dim) {
                 // Qwen interleaves q and gate per head.
                 let q_row = src_q_head * (2 * src_head_dim) + d;
                 qkv[i * qkv_cols + h * head_dim + d] = q.data[q_row * dim + i];
-                let k_col = dim + h * head_dim + d;
-                qkv[i * qkv_cols + k_col] = k.data[(src_kv_head * src_head_dim + d) * dim + i];
-                let v_col = 2 * dim + h * head_dim + d;
-                qkv[i * qkv_cols + v_col] = v.data[(src_kv_head * src_head_dim + d) * dim + i];
+            }
+        }
+        for h in 0..kv_heads {
+            let src_kv_head = h % src_kv_heads;
+            for d in 0..head_dim.min(src_head_dim) {
+                let src_row = src_kv_head * src_head_dim + d;
+                let k_col = q_dim + h * head_dim + d;
+                qkv[i * qkv_cols + k_col] = k.data[src_row * dim + i];
+                let v_col = q_dim + kv_dim + h * head_dim + d;
+                qkv[i * qkv_cols + v_col] = v.data[src_row * dim + i];
             }
         }
     }
@@ -740,8 +778,8 @@ fn map_qwen_block(
     );
 
     let src_ctx = out.shape[1];
-    let mut out_data = vec![0.0f32; dim * dim];
-    for h in 0..heads {
+    let mut out_data = vec![0.0f32; q_dim * dim];
+    for h in 0..q_heads {
         let src_q_head = h % src_heads;
         for d in 0..head_dim.min(src_head_dim) {
             let src_col = src_q_head * src_head_dim + d;
@@ -754,7 +792,7 @@ fn map_qwen_block(
     tensors.insert(
         format!("{prefix}.attn.out.weight"),
         TensorEntry {
-            shape: vec![dim, dim],
+            shape: vec![q_dim, dim],
             data: out_data,
         },
     );
@@ -1113,6 +1151,15 @@ mod tests {
             b.meta_u32(&field("chunk_len"), level.chunk_len as u32);
             b.meta_u32(&field("hidden"), level.hidden as u32);
             b.meta_u32(&field("heads"), level.heads as u32);
+            if let Some(kv_heads) = level.kv_heads {
+                b.meta_u32(&field("kv_heads"), kv_heads as u32);
+            }
+            if let Some(head_dim) = level.qk_head_dim {
+                b.meta_u32(&field("head_dim"), head_dim as u32);
+            }
+            if let Some(rope_dim) = level.rope_dim {
+                b.meta_u32(&field("rope_dim"), rope_dim as u32);
+            }
             b.meta_u32(&field("converter_rank"), level.converter_rank as u32);
             b.meta_u32(&field("encoder_layers"), level.encoder_layers as u32);
             b.meta_u32(&field("decoder_layers"), level.decoder_layers as u32);
@@ -1277,6 +1324,8 @@ mod tests {
         b.meta_u32("qwen35.embedding_length", 4);
         b.meta_u32("qwen35.attention.head_count", 2);
         b.meta_u32("qwen35.attention.head_count_kv", 1);
+        b.meta_u32("qwen35.attention.key_length", 2);
+        b.meta_u32("qwen35.rope.dimension_count", 2);
         b.meta_u32("qwen35.block_count", 1);
         b.meta_u32("qwen35.context_length", 32);
         b.meta_f32("qwen35.rope.freq_base", 10_000.0);
@@ -1327,6 +1376,10 @@ mod tests {
         let gguf = Gguf::from_bytes(b.build()).unwrap();
         let conversion = convert_gguf(&gguf).unwrap();
         assert!(conversion.complete);
+        let level = &conversion.bundle.config.levels[0];
+        assert_eq!(level.kv_heads, Some(1));
+        assert_eq!(level.qk_head_dim, Some(2));
+        assert_eq!(level.rope_dim, Some(2));
 
         let device = Device::flex();
         let expected = Photon::new(conversion.bundle.config.clone(), &device).to_bundle();

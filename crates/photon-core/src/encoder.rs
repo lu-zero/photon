@@ -75,9 +75,18 @@ impl EncoderLevel {
                 Chunker::Linear(Linear::new(cfg.chunk_len * prev_hidden, cfg.hidden, device))
             }
         };
+        let head_dim = cfg.head_dim_for(cfg.hidden);
         let blocks = (0..cfg.encoder_layers)
             .map(|_| {
-                TransformerBlock::new(cfg.hidden, cfg.heads, cfg.ffn_hidden(), norm_eps, device)
+                TransformerBlock::with_gqa(
+                    cfg.hidden,
+                    cfg.heads,
+                    cfg.kv_heads(),
+                    head_dim,
+                    cfg.ffn_hidden(),
+                    norm_eps,
+                    device,
+                )
             })
             .collect();
         Self {
@@ -86,7 +95,13 @@ impl EncoderLevel {
             out_dim: cfg.hidden,
             chunker,
             blocks,
-            rope: RotaryEmbedding::new(cfg.head_dim(), max_units, cfg.rope_theta, device),
+            rope: RotaryEmbedding::with_rotary_dim(
+                head_dim,
+                cfg.rope_dim_for(head_dim),
+                max_units,
+                cfg.rope_theta,
+                device,
+            ),
         }
     }
 

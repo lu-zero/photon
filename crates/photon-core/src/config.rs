@@ -44,8 +44,18 @@ pub struct LevelConfig {
     pub chunk_len: usize,
     /// `D_l`: hidden width of the level-`l` encoder/decoder.
     pub hidden: usize,
-    /// Number of attention heads used inside this level.
+    /// Number of query attention heads used inside this level.
     pub heads: usize,
+    /// Number of key/value heads (`heads` when absent). Allows grouped-query
+    /// attention when smaller than `heads`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_heads: Option<usize>,
+    /// Width of each query/key/value head (`hidden / heads` when absent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qk_head_dim: Option<usize>,
+    /// Number of rotary dimensions per head (`head_dim` when absent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rope_dim: Option<usize>,
     /// `R_l`: conditioning vectors produced by the converter.
     pub converter_rank: usize,
     /// Transformer blocks in the context encoder `F^(l)`.
@@ -73,6 +83,9 @@ impl LevelConfig {
             chunk_len,
             hidden,
             heads,
+            kv_heads: None,
+            qk_head_dim: None,
+            rope_dim: None,
             converter_rank,
             encoder_layers: 1,
             decoder_layers: 1,
@@ -82,9 +95,24 @@ impl LevelConfig {
         }
     }
 
-    /// Head width, `D_l / heads`.
+    /// Number of key/value heads.
+    pub fn kv_heads(&self) -> usize {
+        self.kv_heads.unwrap_or(self.heads)
+    }
+
+    /// Head width for a tensor of residual `width`.
+    pub fn head_dim_for(&self, width: usize) -> usize {
+        self.qk_head_dim.unwrap_or(width / self.heads)
+    }
+
+    /// Encoder head width, `D_l / heads` by default.
     pub fn head_dim(&self) -> usize {
-        self.hidden / self.heads
+        self.head_dim_for(self.hidden)
+    }
+
+    /// Rotary width for a head of `head_dim` dimensions.
+    pub fn rope_dim_for(&self, head_dim: usize) -> usize {
+        self.rope_dim.unwrap_or(head_dim)
     }
 
     /// Hidden width of the SwiGLU feed-forward.
@@ -176,16 +204,33 @@ impl PhotonConfig {
                     "level {l}: hidden, heads and converter_rank must be non-zero"
                 )));
             }
-            if level.hidden % level.heads != 0 {
+            if level.qk_head_dim.is_none()
+                && (level.hidden % level.heads != 0 || prev % level.heads != 0)
+            {
                 return Err(ConfigError::new(format!(
-                    "level {l}: hidden ({}) must be divisible by heads ({})",
+                    "level {l}: hidden ({}) and input width ({prev}) must be divisible by heads ({}) when head_dim is not set",
                     level.hidden, level.heads
                 )));
             }
-            if level.head_dim() % 2 != 0 {
+            let kv_heads = level.kv_heads();
+            if kv_heads == 0 || kv_heads > level.heads || level.heads % kv_heads != 0 {
                 return Err(ConfigError::new(format!(
-                    "level {l}: head_dim ({}) must be even for RoPE",
-                    level.head_dim()
+                    "level {l}: kv_heads ({kv_heads}) must divide heads ({})",
+                    level.heads
+                )));
+            }
+            let enc_head = level.head_dim_for(level.hidden);
+            let dec_head = level.head_dim_for(prev);
+            if enc_head == 0 || dec_head == 0 || enc_head % 2 != 0 || dec_head % 2 != 0 {
+                return Err(ConfigError::new(format!(
+                    "level {l}: head widths ({enc_head}, {dec_head}) must be non-zero and even for RoPE"
+                )));
+            }
+            if let Some(rope) = level.rope_dim
+                && (rope == 0 || rope % 2 != 0 || rope > enc_head || rope > dec_head)
+            {
+                return Err(ConfigError::new(format!(
+                    "level {l}: rope_dim ({rope}) must be even and at most the head widths ({enc_head}, {dec_head})"
                 )));
             }
             if level.encoder_layers == 0 || level.decoder_layers == 0 {
@@ -266,6 +311,18 @@ mod tests {
     fn heads_must_divide_hidden() {
         let mut config = PhotonConfig::tiny();
         config.levels[0].heads = 3;
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn gqa_and_partial_rope_are_valid() {
+        let mut config = PhotonConfig::tiny();
+        config.levels[0].kv_heads = Some(1);
+        config.levels[0].qk_head_dim = Some(8);
+        config.levels[0].rope_dim = Some(4);
+        config.validate().unwrap();
+
+        config.levels[0].kv_heads = Some(3);
         assert!(config.validate().is_err());
     }
 
