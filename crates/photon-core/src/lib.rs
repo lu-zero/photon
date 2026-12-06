@@ -14,6 +14,7 @@ pub mod layers;
 pub mod loss;
 pub mod model;
 
+pub use burn_tensor;
 pub use config::{LevelConfig, PhotonConfig};
 pub use model::Photon;
 
