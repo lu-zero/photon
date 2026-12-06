@@ -4,6 +4,7 @@
 
 pub mod attention;
 pub mod block;
+pub mod bundle;
 pub mod config;
 pub mod decoder;
 pub mod encoder;

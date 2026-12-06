@@ -1,0 +1,455 @@
+//! Named, flat weight bundles: the interchange format between the model and
+//! the GGUF converter.
+//!
+//! A bundle is a [`PhotonConfig`] plus a map from canonical tensor names to
+//! dense `f32` data. Names are defined in [`names`]. The mapping is total for a
+//! fully materialized model, so `to_bundle`/`from_bundle` round-trip exactly.
+
+use std::{collections::BTreeMap, fmt};
+
+use burn_tensor::{Device, Tensor, TensorData};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    block::TransformerBlock,
+    config::{ConfigError, PhotonConfig},
+    encoder::Chunker,
+    model::Photon,
+};
+
+/// Canonical tensor names.
+pub mod names {
+    /// `[vocab, D_0]` token embedding.
+    pub const TOKEN_EMBED: &str = "token_embd.weight";
+    /// `[D_0, vocab]` output projection.
+    pub const LM_HEAD_WEIGHT: &str = "lm_head.weight";
+    /// `[vocab]` output bias.
+    pub const LM_HEAD_BIAS: &str = "lm_head.bias";
+
+    /// Learned start latent at a 1-based level.
+    pub fn start(level: usize) -> String {
+        format!("level.{level}.start")
+    }
+
+    /// Encoder chunker projection (linear chunker only).
+    pub fn enc_chunker_weight(level: usize) -> String {
+        format!("level.{level}.enc.chunker.weight")
+    }
+
+    /// Encoder chunker bias (linear chunker only).
+    pub fn enc_chunker_bias(level: usize) -> String {
+        format!("level.{level}.enc.chunker.bias")
+    }
+
+    /// Converter projection.
+    pub fn dec_converter_weight(level: usize) -> String {
+        format!("level.{level}.dec.converter.weight")
+    }
+
+    /// Converter bias.
+    pub fn dec_converter_bias(level: usize) -> String {
+        format!("level.{level}.dec.converter.bias")
+    }
+
+    /// Local decoder output projection.
+    pub fn dec_out_proj_weight(level: usize) -> String {
+        format!("level.{level}.dec.out_proj.weight")
+    }
+
+    /// Local decoder output bias.
+    pub fn dec_out_proj_bias(level: usize) -> String {
+        format!("level.{level}.dec.out_proj.bias")
+    }
+
+    /// Prefix of a block inside a level, `level.{l}.{enc|dec}.blocks.{b}`.
+    pub fn block(level: usize, side: &str, block: usize) -> String {
+        format!("level.{level}.{side}.blocks.{block}")
+    }
+}
+
+/// One named tensor.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TensorEntry {
+    /// Logical row-major shape (GGUF stores the reverse).
+    pub shape: Vec<usize>,
+    /// Row-major `f32` data, `shape.iter().product()` elements.
+    pub data: Vec<f32>,
+}
+
+impl TensorEntry {
+    /// Number of elements.
+    pub fn numel(&self) -> usize {
+        self.shape.iter().product()
+    }
+}
+
+/// A model configuration plus its named tensors.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PhotonBundle {
+    /// Model configuration.
+    pub config: PhotonConfig,
+    /// Tensors by canonical name.
+    pub tensors: BTreeMap<String, TensorEntry>,
+}
+
+/// Bundle conversion failures.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BundleError {
+    /// The configuration is invalid.
+    Config(ConfigError),
+    /// A required tensor is absent.
+    Missing(String),
+    /// A tensor has the wrong shape or element count.
+    Shape {
+        /// Tensor name.
+        name: String,
+        /// Expected logical shape.
+        expected: Vec<usize>,
+        /// Actual logical shape.
+        actual: Vec<usize>,
+    },
+}
+
+impl fmt::Display for BundleError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Config(err) => write!(f, "invalid config: {err}"),
+            Self::Missing(name) => write!(f, "missing tensor {name}"),
+            Self::Shape {
+                name,
+                expected,
+                actual,
+            } => write!(f, "tensor {name}: expected shape {expected:?}, got {actual:?}"),
+        }
+    }
+}
+
+impl std::error::Error for BundleError {}
+
+impl From<ConfigError> for BundleError {
+    fn from(value: ConfigError) -> Self {
+        Self::Config(value)
+    }
+}
+
+fn put<const D: usize>(map: &mut BTreeMap<String, TensorEntry>, name: String, t: &Tensor<D>) {
+    map.insert(
+        name,
+        TensorEntry {
+            shape: t.dims().to_vec(),
+            data: t.clone().into_data().try_to_vec::<f32>().unwrap(),
+        },
+    );
+}
+
+fn get<const D: usize>(
+    map: &BTreeMap<String, TensorEntry>,
+    name: &str,
+    expected: [usize; D],
+    device: &Device,
+) -> Result<Tensor<D>, BundleError> {
+    let entry = map
+        .get(name)
+        .ok_or_else(|| BundleError::Missing(name.to_string()))?;
+    if entry.shape != expected {
+        return Err(BundleError::Shape {
+            name: name.to_string(),
+            expected: expected.to_vec(),
+            actual: entry.shape.clone(),
+        });
+    }
+    if entry.numel() != entry.data.len() {
+        return Err(BundleError::Shape {
+            name: name.to_string(),
+            expected: entry.shape.clone(),
+            actual: vec![entry.data.len()],
+        });
+    }
+    Ok(Tensor::<D>::from_data(
+        TensorData::new(entry.data.clone(), expected),
+        device,
+    ))
+}
+
+fn get_optional<const D: usize>(
+    map: &BTreeMap<String, TensorEntry>,
+    name: &str,
+    expected: [usize; D],
+    device: &Device,
+) -> Result<Option<Tensor<D>>, BundleError> {
+    if map.contains_key(name) {
+        get(map, name, expected, device).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+fn put_block(map: &mut BTreeMap<String, TensorEntry>, prefix: &str, block: &TransformerBlock) {
+    put(map, format!("{prefix}.attn_norm.gamma"), &block.attn_norm.gamma);
+    put(map, format!("{prefix}.attn.qkv.weight"), &block.attn.qkv.weight);
+    put(map, format!("{prefix}.attn.qkv.bias"), &block.attn.qkv.bias);
+    put(map, format!("{prefix}.attn.out.weight"), &block.attn.out.weight);
+    put(map, format!("{prefix}.attn.out.bias"), &block.attn.out.bias);
+    put(map, format!("{prefix}.ffn_norm.gamma"), &block.ffn_norm.gamma);
+    put(map, format!("{prefix}.ffn.gate.weight"), &block.ffn.gate.weight);
+    put(map, format!("{prefix}.ffn.gate.bias"), &block.ffn.gate.bias);
+    put(map, format!("{prefix}.ffn.up.weight"), &block.ffn.up.weight);
+    put(map, format!("{prefix}.ffn.up.bias"), &block.ffn.up.bias);
+    put(map, format!("{prefix}.ffn.down.weight"), &block.ffn.down.weight);
+    put(map, format!("{prefix}.ffn.down.bias"), &block.ffn.down.bias);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_block(
+    map: &BTreeMap<String, TensorEntry>,
+    prefix: &str,
+    dim: usize,
+    ffn: usize,
+    heads: usize,
+    eps: f64,
+    device: &Device,
+) -> Result<TransformerBlock, BundleError> {
+    let need2 = |name: String, expected: [usize; 2]| -> Result<Tensor<2>, BundleError> {
+        get_optional(map, &name, expected, device)?.ok_or(BundleError::Missing(name))
+    };
+    let need1 = |name: String, expected: [usize; 1]| -> Result<Tensor<1>, BundleError> {
+        get_optional(map, &name, expected, device)?.ok_or(BundleError::Missing(name))
+    };
+    assert_eq!(dim % heads, 0, "heads must divide the block width");
+    let mut block = TransformerBlock::new(dim, heads, ffn, eps, device);
+    block.attn.heads = heads;
+    block.attn.head_dim = dim / heads;
+    block.attn_norm = crate::layers::RmsNorm {
+        gamma: need1(format!("{prefix}.attn_norm.gamma"), [dim])?,
+        eps,
+    };
+    block.attn.qkv = crate::layers::Linear::from_parts(
+        need2(format!("{prefix}.attn.qkv.weight"), [dim, 3 * dim])?,
+        need1(format!("{prefix}.attn.qkv.bias"), [3 * dim])?,
+    );
+    block.attn.out = crate::layers::Linear::from_parts(
+        need2(format!("{prefix}.attn.out.weight"), [dim, dim])?,
+        need1(format!("{prefix}.attn.out.bias"), [dim])?,
+    );
+    block.ffn_norm = crate::layers::RmsNorm {
+        gamma: need1(format!("{prefix}.ffn_norm.gamma"), [dim])?,
+        eps,
+    };
+    block.ffn.gate = crate::layers::Linear::from_parts(
+        need2(format!("{prefix}.ffn.gate.weight"), [dim, ffn])?,
+        need1(format!("{prefix}.ffn.gate.bias"), [ffn])?,
+    );
+    block.ffn.up = crate::layers::Linear::from_parts(
+        need2(format!("{prefix}.ffn.up.weight"), [dim, ffn])?,
+        need1(format!("{prefix}.ffn.up.bias"), [ffn])?,
+    );
+    block.ffn.down = crate::layers::Linear::from_parts(
+        need2(format!("{prefix}.ffn.down.weight"), [ffn, dim])?,
+        need1(format!("{prefix}.ffn.down.bias"), [dim])?,
+    );
+    Ok(block)
+}
+
+impl Photon {
+    /// Export every parameter under its canonical name.
+    pub fn to_bundle(&self) -> PhotonBundle {
+        let mut tensors = BTreeMap::new();
+        put(&mut tensors, names::TOKEN_EMBED.to_string(), &self.embed);
+        put(&mut tensors, names::LM_HEAD_WEIGHT.to_string(), &self.lm_head.weight);
+        put(&mut tensors, names::LM_HEAD_BIAS.to_string(), &self.lm_head.bias);
+
+        for l in 1..=self.config.levels() {
+            put(&mut tensors, names::start(l), &self.start_latents[l - 1]);
+
+            let enc = &self.encoder[l - 1];
+            if let Chunker::Linear(linear) = &enc.chunker {
+                put(&mut tensors, names::enc_chunker_weight(l), &linear.weight);
+                put(&mut tensors, names::enc_chunker_bias(l), &linear.bias);
+            }
+            for (b, block) in enc.blocks.iter().enumerate() {
+                put_block(&mut tensors, &names::block(l, "enc", b), block);
+            }
+
+            let dec = &self.decoder[l - 1];
+            put(
+                &mut tensors,
+                names::dec_converter_weight(l),
+                &dec.converter.linear.weight,
+            );
+            put(
+                &mut tensors,
+                names::dec_converter_bias(l),
+                &dec.converter.linear.bias,
+            );
+            for (b, block) in dec.local.blocks.iter().enumerate() {
+                put_block(&mut tensors, &names::block(l, "dec", b), block);
+            }
+            put(
+                &mut tensors,
+                names::dec_out_proj_weight(l),
+                &dec.local.out_proj.weight,
+            );
+            put(
+                &mut tensors,
+                names::dec_out_proj_bias(l),
+                &dec.local.out_proj.bias,
+            );
+        }
+
+        PhotonBundle {
+            config: self.config.clone(),
+            tensors,
+        }
+    }
+
+    /// Build a model from a bundle, requiring every canonical tensor.
+    pub fn from_bundle(bundle: &PhotonBundle, device: &Device) -> Result<Self, BundleError> {
+        Self::apply_bundle(bundle, device, true)
+    }
+
+    /// Overlay whatever tensors a bundle provides onto a fresh model.
+    pub fn apply_bundle(
+        bundle: &PhotonBundle,
+        device: &Device,
+        strict: bool,
+    ) -> Result<Self, BundleError> {
+        bundle.config.validate()?;
+        let mut model = Photon::new(bundle.config.clone(), device);
+        let map = &bundle.tensors;
+        let levels = model.config.levels();
+
+        if let Some(v) = get_optional(map, names::TOKEN_EMBED, [bundle.config.vocab, bundle.config.d_model], device)? {
+            model.embed = v;
+        } else if strict {
+            return Err(BundleError::Missing(names::TOKEN_EMBED.into()));
+        }
+        let head_w = [bundle.config.d_model, bundle.config.vocab];
+        if let Some(v) = get_optional(map, names::LM_HEAD_WEIGHT, head_w, device)? {
+            model.lm_head.weight = v;
+        } else if strict {
+            return Err(BundleError::Missing(names::LM_HEAD_WEIGHT.into()));
+        }
+        if let Some(v) = get_optional(map, names::LM_HEAD_BIAS, [bundle.config.vocab], device)? {
+            model.lm_head.bias = v;
+        } else if strict {
+            return Err(BundleError::Missing(names::LM_HEAD_BIAS.into()));
+        }
+
+        for l in 1..=levels {
+            let prev = model.config.input_hidden(l);
+            let cfg = model.config.levels[l - 1].clone();
+
+            if let Some(v) = get_optional(map, &names::start(l), [cfg.hidden], device)? {
+                model.start_latents[l - 1] = v;
+            } else if strict {
+                return Err(BundleError::Missing(names::start(l)));
+            }
+
+            match &mut model.encoder[l - 1].chunker {
+                Chunker::Linear(linear) => {
+                    let w = [cfg.chunk_len * prev, cfg.hidden];
+                    if let Some(v) = get_optional(map, &names::enc_chunker_weight(l), w, device)? {
+                        linear.weight = v;
+                    } else if strict {
+                        return Err(BundleError::Missing(names::enc_chunker_weight(l)));
+                    }
+                    if let Some(v) = get_optional(map, &names::enc_chunker_bias(l), [cfg.hidden], device)? {
+                        linear.bias = v;
+                    } else if strict {
+                        return Err(BundleError::Missing(names::enc_chunker_bias(l)));
+                    }
+                }
+                Chunker::Concat => {}
+            }
+
+            for b in 0..model.encoder[l - 1].blocks.len() {
+                let prefix = names::block(l, "enc", b);
+                let dim = cfg.hidden;
+                let ffn = cfg.ffn_hidden();
+                if strict || has_block(map, &prefix) {
+                    let block = load_block(map, &prefix, dim, ffn, cfg.heads, model.config.norm_eps, device)?;
+                    model.encoder[l - 1].blocks[b] = block;
+                }
+            }
+
+            let rank = cfg.converter_rank;
+            let conv_w = [cfg.hidden, rank * prev];
+            let conv_b = [rank * prev];
+            if let Some(v) = get_optional(map, &names::dec_converter_weight(l), conv_w, device)? {
+                model.decoder[l - 1].converter.linear.weight = v;
+            } else if strict {
+                return Err(BundleError::Missing(names::dec_converter_weight(l)));
+            }
+            if let Some(v) = get_optional(map, &names::dec_converter_bias(l), conv_b, device)? {
+                model.decoder[l - 1].converter.linear.bias = v;
+            } else if strict {
+                return Err(BundleError::Missing(names::dec_converter_bias(l)));
+            }
+
+            for b in 0..model.decoder[l - 1].local.blocks.len() {
+                let prefix = names::block(l, "dec", b);
+                let dim = prev;
+                let ffn = cfg.ffn_mult * prev;
+                if strict || has_block(map, &prefix) {
+                    let block = load_block(map, &prefix, dim, ffn, cfg.heads, model.config.norm_eps, device)?;
+                    model.decoder[l - 1].local.blocks[b] = block;
+                }
+            }
+
+            if let Some(v) = get_optional(map, &names::dec_out_proj_weight(l), [prev, prev], device)? {
+                model.decoder[l - 1].local.out_proj.weight = v;
+            } else if strict {
+                return Err(BundleError::Missing(names::dec_out_proj_weight(l)));
+            }
+            if let Some(v) = get_optional(map, &names::dec_out_proj_bias(l), [prev], device)? {
+                model.decoder[l - 1].local.out_proj.bias = v;
+            } else if strict {
+                return Err(BundleError::Missing(names::dec_out_proj_bias(l)));
+            }
+        }
+        Ok(model)
+    }
+}
+
+fn has_block(map: &BTreeMap<String, TensorEntry>, prefix: &str) -> bool {
+    let prefix = format!("{prefix}.");
+    map.keys().any(|k| k.starts_with(&prefix))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::PhotonConfig;
+
+    #[test]
+    fn bundle_round_trips_the_model() {
+        let device = crate::test_device();
+        let model = Photon::new(PhotonConfig::tiny(), &device);
+        let bundle = model.to_bundle();
+        let loaded = Photon::from_bundle(&bundle, &device).unwrap();
+        let again = loaded.to_bundle();
+        assert_eq!(bundle, again);
+    }
+
+    #[test]
+    fn strict_load_rejects_missing_tensors() {
+        let device = crate::test_device();
+        let model = Photon::new(PhotonConfig::tiny(), &device);
+        let mut bundle = model.to_bundle();
+        bundle.tensors.remove(names::TOKEN_EMBED);
+        let err = Photon::from_bundle(&bundle, &device).unwrap_err();
+        assert_eq!(err, BundleError::Missing(names::TOKEN_EMBED.into()));
+    }
+
+    #[test]
+    fn lenient_load_accepts_partial_bundles() {
+        let device = crate::test_device();
+        let model = Photon::new(PhotonConfig::tiny(), &device);
+        let mut bundle = model.to_bundle();
+        bundle.tensors.retain(|k, _| k == names::TOKEN_EMBED);
+        let loaded = Photon::apply_bundle(&bundle, &device, false).unwrap();
+        let embed: Vec<f32> = loaded.embed.into_data().try_to_vec().unwrap();
+        let expected: Vec<f32> = model.embed.into_data().try_to_vec().unwrap();
+        assert_eq!(embed, expected);
+    }
+}

@@ -13,15 +13,17 @@ Lightspeed and Memory-Efficient Language Generation*, ACL 2026, pp. 38365-38383,
 
 ```text
 docs/design.md        architecture notes, decisions and milestones
-crates/photon-core    config, chunking, encoder/decoder, losses, generation
+crates/photon-core    config, chunking, encoder/decoder, losses, generation, bundles
 crates/photon-cli     tiny demo binary
+crates/photon-convert GGUF -> PHOTON bundle converter
 ```
 
 ## Status
 
-Draft, milestone M3: hierarchical forward pass, local causal decoding, the
-recursive consistency loss, both generation schedules, and KV-cached decoding
-of the top-level encoder and local decoders, on a tiny configuration.
+Draft, milestone M4: hierarchical forward pass, local causal decoding, the
+recursive consistency loss, both generation schedules, KV-cached decoding of
+the top-level encoder and local decoders, and a GGUF converter built on
+`../burn-vllm/crates/model-loader`.
 
 ## Build and test
 
@@ -43,6 +45,6 @@ unaffected since its default build is CUDA/wgpu. Burn is on the latest
 
 - ~~M2: greedy HierGen/RecGen schedules and schedule-equivalence tests~~
 - ~~M3: KV cache for the top-level encoder and local decoders~~
-- M4: GGUF converter built on `../burn-vllm/crates/model-loader`
+- ~~M4: GGUF converter built on `../burn-vllm/crates/model-loader`~~
 
 See `docs/design.md` for details.

@@ -1,7 +1,7 @@
 # PHOTON draft: design notes
 
-Status: draft, milestones M0-M3 complete (forward pass, schedules, KV cache).
-Next: M4, the GGUF converter.
+Status: draft, milestones M0-M4 complete (forward pass, schedules, KV cache,
+GGUF converter).
 Paper: *PHOTON: Hierarchical Autoregressive Modeling for Lightspeed and
 Memory-Efficient Language Generation*, Ichikawa et al., ACL 2026,
 pp. 38365-38383, <https://aclanthology.org/2026.acl-long.1778/>.
@@ -203,8 +203,9 @@ Workspace layout:
 photon/
 ├── docs/design.md            # this file
 ├── crates/
-│   ├── photon-core/          # config, indexing, model, loss, generation
-│   └── photon-cli/           # tiny demo binary
+│   ├── photon-core/          # config, indexing, model, loss, generation, bundles
+│   ├── photon-cli/           # tiny demo binary
+│   └── photon-convert/       # GGUF -> PHOTON bundle converter
 └── Cargo.toml
 ```
 
@@ -260,25 +261,36 @@ stays at the tensor level so the semantics are testable first.
   streams. This tests the schedule, not the model.
 - M3: cached decode equals full recompute token for token.
 
-## 8. GGUF converter plan
+## 8. GGUF converter
 
 `../burn-vllm/crates/model-loader` is a backend-neutral mmap GGUF v2/v3 loader
 with GGML block-layout validation and f32 dequantization (`Gguf`, `TensorInfo`,
-`TensorSession`). It has no Burn dependency, so `photon-convert` can reuse it
-directly.
+`TensorSession`). It has no Burn dependency, so `photon-convert` reuses it
+directly (path dependency).
 
-Planned scope:
+Implemented:
 
-1. read GGUF metadata (architecture, context length, embedding width, head
-   count) and map it onto `PhotonConfig`,
-2. stream tensors as f32 and remap GGUF names to PHOTON parameter names,
-3. write a PHOTON weight bundle (config JSON + tensor file) that `photon-cli`
-   can load,
-4. start with a tiny LLaMA-family checkpoint for smoke tests; a pretrained
-   PHOTON GGUF does not exist, so the converter is a tooling path, not a
-   quality path.
+- `photon-convert inspect <file.gguf>` prints the version, architecture,
+  metadata and tensor inventory (logical row-major shapes, dtype, bytes).
+- `photon-convert convert <file.gguf> <out.json>` reads a PHOTON GGUF and
+  writes a `PhotonBundle` (config + dense f32 tensors) as JSON.
+- `photon_core::bundle` defines the canonical tensor names and the
+  strict/lenient `Photon::from_bundle` / `apply_bundle` loaders.
+- The round-trip test builds a tiny PHOTON GGUF in memory, converts it, checks
+  every tensor, loads it into a `Photon`, and re-exports an identical bundle.
 
-Tokenizer export is explicitly out of scope for the first converter.
+The PHOTON GGUF schema:
+
+- `general.architecture = "photon"`,
+- `photon.{vocab_size,d_model,max_seq_len,recursive_weight,norm_eps,level_count}`
+  and per level `photon.level.{l}.{chunk_len,hidden,heads,converter_rank,
+  encoder_layers,decoder_layers,ffn_mult,chunker,rope_theta}`,
+- tensor names from `photon_core::bundle::names` (`token_embd.weight`,
+  `lm_head.*`, `level.{l}.enc.*`, `level.{l}.dec.*`).
+
+Not yet done: importing arbitrary LLaMA-family GGUFs (only `photon`
+architecture is accepted), tokenizer export, and a compact binary tensor
+format instead of JSON.
 
 ## 9. Decisions and open questions
 
