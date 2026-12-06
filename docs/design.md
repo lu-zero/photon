@@ -1,6 +1,7 @@
 # PHOTON draft: design notes
 
-Status: draft, milestone M0 (notes + workspace skeleton).
+Status: draft, milestones M0-M3 complete (forward pass, schedules, KV cache).
+Next: M4, the GGUF converter.
 Paper: *PHOTON: Hierarchical Autoregressive Modeling for Lightspeed and
 Memory-Efficient Language Generation*, Ichikawa et al., ACL 2026,
 pp. 38365-38383, <https://aclanthology.org/2026.acl-long.1778/>.

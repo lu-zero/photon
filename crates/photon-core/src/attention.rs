@@ -9,13 +9,73 @@ pub const MASK_VALUE: f32 = -1.0e9;
 
 /// Dense lower-triangular additive mask of shape `[1, seq, seq]`.
 pub fn causal_mask(seq: usize, device: &Device) -> Tensor<3> {
-    let mut data = vec![0.0f32; seq * seq];
+    causal_mask_offset(seq, seq, 0, device)
+}
+
+/// Additive causal mask for `seq` new queries against `total` keys, where the
+/// first new query sits at absolute position `offset`.
+pub fn causal_mask_offset(
+    seq: usize,
+    total: usize,
+    offset: usize,
+    device: &Device,
+) -> Tensor<3> {
+    assert!(offset + seq <= total, "mask window exceeds the key length");
+    let mut data = vec![MASK_VALUE; seq * total];
     for i in 0..seq {
-        for j in (i + 1)..seq {
-            data[i * seq + j] = MASK_VALUE;
+        for j in 0..=(offset + i) {
+            data[i * total + j] = 0.0;
         }
     }
-    Tensor::<2>::from_data(TensorData::new(data, [seq, seq]), device).reshape([1, seq, seq])
+    Tensor::<2>::from_data(TensorData::new(data, [seq, total]), device).reshape([1, seq, total])
+}
+
+/// Key/value cache for one attention layer, `[heads, seq, head_dim]`.
+#[derive(Debug, Clone, Default)]
+pub struct KvCache {
+    keys: Option<Tensor<3>>,
+    values: Option<Tensor<3>>,
+}
+
+impl KvCache {
+    /// An empty cache.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Number of cached positions.
+    pub fn len(&self) -> usize {
+        self.keys.as_ref().map(|k| k.dims()[1]).unwrap_or(0)
+    }
+
+    /// Whether the cache is empty.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Drop everything.
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    fn append(&mut self, keys: Tensor<3>, values: Tensor<3>) {
+        self.keys = Some(match self.keys.take() {
+            Some(old) => Tensor::cat(vec![old, keys], 1),
+            None => keys,
+        });
+        self.values = Some(match self.values.take() {
+            Some(old) => Tensor::cat(vec![old, values], 1),
+            None => values,
+        });
+    }
+
+    fn keys(&self) -> &Tensor<3> {
+        self.keys.as_ref().expect("cache is empty")
+    }
+
+    fn values(&self) -> &Tensor<3> {
+        self.values.as_ref().expect("cache is empty")
+    }
 }
 
 /// Additive mask that forbids attention across chunk boundaries.
@@ -61,8 +121,27 @@ impl MultiHeadAttention {
 
     /// Apply causal self-attention to `[seq, dim]`.
     pub fn forward(&self, x: Tensor<2>, rope: &RotaryEmbedding, rope_offset: usize) -> Tensor<2> {
+        self.forward_cached(x, rope, rope_offset, &mut KvCache::new())
+    }
+
+    /// Causal self-attention with a persistent KV cache.
+    ///
+    /// `rope_offset` is the absolute position of the first new row and must
+    /// equal the number of already cached positions.
+    pub fn forward_cached(
+        &self,
+        x: Tensor<2>,
+        rope: &RotaryEmbedding,
+        rope_offset: usize,
+        cache: &mut KvCache,
+    ) -> Tensor<2> {
         let device = x.device();
         let [seq, dim] = x.dims();
+        assert_eq!(
+            cache.len(),
+            rope_offset,
+            "RoPE offset must match the cached length"
+        );
         let qkv = self.qkv.forward(x);
         let q = qkv.clone().narrow(1, 0, dim);
         let k = qkv.clone().narrow(1, dim, dim);
@@ -80,11 +159,16 @@ impl MultiHeadAttention {
         );
         let v = v.reshape([seq, heads, head_dim]).swap_dims(0, 1);
 
+        cache.append(k, v);
+        let total = cache.len();
+        let k_all = cache.keys().clone();
+        let v_all = cache.values().clone();
+
         let scale = (head_dim as f32).sqrt();
-        let scores = q.matmul(k.swap_dims(1, 2)).div_scalar(scale);
-        let scores = scores.add(causal_mask(seq, &device));
+        let scores = q.matmul(k_all.swap_dims(1, 2)).div_scalar(scale);
+        let scores = scores.add(causal_mask_offset(seq, total, rope_offset, &device));
         let weights = activation::softmax(scores, 2);
-        let context = weights.matmul(v);
+        let context = weights.matmul(v_all);
         let merged = context.swap_dims(0, 1).reshape([seq, dim]);
         self.out.forward(merged)
     }
@@ -161,5 +245,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn cached_attention_matches_full_recompute() {
+        let device = crate::test_device();
+        let attn = MultiHeadAttention::new(8, 2, &device);
+        let rope = RotaryEmbedding::new(4, 16, 10_000.0, &device);
+        let x = Tensor::<2>::from_data(
+            TensorData::new(
+                (0..40).map(|i| (i as f32 * 0.13).sin()).collect::<Vec<_>>(),
+                [5, 8],
+            ),
+            &device,
+        );
+        let full = to_vec(attn.forward(x.clone(), &rope, 0));
+
+        let mut cache = KvCache::new();
+        let first = attn.forward_cached(x.clone().narrow(0, 0, 2), &rope, 0, &mut cache);
+        let second = attn.forward_cached(x.narrow(0, 2, 3), &rope, 2, &mut cache);
+        let incremental = [to_vec(first), to_vec(second)].concat();
+
+        for (i, (a, b)) in full.iter().zip(&incremental).enumerate() {
+            assert!((a - b).abs() < 1e-5, "row {}: {a} vs {b}", i / 8);
+        }
+        assert_eq!(cache.len(), 5);
     }
 }

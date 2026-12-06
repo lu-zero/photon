@@ -3,7 +3,7 @@
 use burn_tensor::{Device, Tensor};
 
 use crate::{
-    attention::MultiHeadAttention,
+    attention::{KvCache, MultiHeadAttention},
     layers::{FeedForward, RmsNorm, RotaryEmbedding},
 };
 
@@ -40,7 +40,23 @@ impl TransformerBlock {
         rope: &RotaryEmbedding,
         rope_offset: usize,
     ) -> Tensor<2> {
-        let attn = self.attn.forward(self.attn_norm.forward(x.clone()), rope, rope_offset);
+        self.forward_cached(x, rope, rope_offset, &mut KvCache::new())
+    }
+
+    /// Apply the block with a persistent attention KV cache.
+    pub fn forward_cached(
+        &self,
+        x: Tensor<2>,
+        rope: &RotaryEmbedding,
+        rope_offset: usize,
+        cache: &mut KvCache,
+    ) -> Tensor<2> {
+        let attn = self.attn.forward_cached(
+            self.attn_norm.forward(x.clone()),
+            rope,
+            rope_offset,
+            cache,
+        );
         let x = x.add(attn);
         let ffn = self.ffn.forward(self.ffn_norm.forward(x.clone()));
         x.add(ffn)
@@ -54,9 +70,22 @@ pub fn run_blocks(
     rope: &RotaryEmbedding,
     rope_offset: usize,
 ) -> Tensor<2> {
+    let mut caches = vec![KvCache::new(); blocks.len()];
+    run_blocks_cached(blocks, x, rope, rope_offset, &mut caches)
+}
+
+/// Run a stack of blocks with one KV cache per block.
+pub fn run_blocks_cached(
+    blocks: &[TransformerBlock],
+    x: Tensor<2>,
+    rope: &RotaryEmbedding,
+    rope_offset: usize,
+    caches: &mut [KvCache],
+) -> Tensor<2> {
+    assert_eq!(blocks.len(), caches.len(), "one cache per block");
     let mut x = x;
-    for block in blocks {
-        x = block.forward(x, rope, rope_offset);
+    for (block, cache) in blocks.iter().zip(caches) {
+        x = block.forward_cached(x, rope, rope_offset, cache);
     }
     x
 }

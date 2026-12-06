@@ -3,7 +3,8 @@
 use burn_tensor::{Device, Tensor};
 
 use crate::{
-    block::{TransformerBlock, run_blocks},
+    attention::KvCache,
+    block::{TransformerBlock, run_blocks, run_blocks_cached},
     config::{ChunkerKind, LevelConfig},
     layers::{Linear, RotaryEmbedding},
 };
@@ -31,6 +32,20 @@ impl Chunker {
             }
             Chunker::Linear(linear) => linear.forward(x),
         }
+    }
+}
+
+/// KV caches for one encoder level, plus the number of encoded positions.
+#[derive(Debug, Clone)]
+pub struct EncoderCache {
+    caches: Vec<KvCache>,
+    offset: usize,
+}
+
+impl EncoderCache {
+    /// Number of summaries already encoded.
+    pub fn offset(&self) -> usize {
+        self.offset
     }
 }
 
@@ -87,6 +102,35 @@ impl EncoderLevel {
     pub fn forward(&self, x: Tensor<2>) -> Tensor<2> {
         let x = self.chunker.forward(x, self.chunk_len, self.out_dim);
         run_blocks(&self.blocks, x, &self.rope, 0)
+    }
+
+    /// Fresh KV caches for the context encoder.
+    pub fn new_cache(&self) -> EncoderCache {
+        EncoderCache {
+            caches: vec![KvCache::new(); self.blocks.len()],
+            offset: 0,
+        }
+    }
+
+    /// Contextualize chunk summaries, reusing and extending `cache`.
+    ///
+    /// `summaries` holds only the new rows; the returned states correspond to
+    /// those rows.
+    pub fn encode_summaries_cached(
+        &self,
+        summaries: Tensor<2>,
+        cache: &mut EncoderCache,
+    ) -> Tensor<2> {
+        let seq = summaries.dims()[0];
+        let out = run_blocks_cached(
+            &self.blocks,
+            summaries,
+            &self.rope,
+            cache.offset,
+            &mut cache.caches,
+        );
+        cache.offset += seq;
+        out
     }
 }
 

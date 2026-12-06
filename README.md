@@ -19,8 +19,9 @@ crates/photon-cli     tiny demo binary
 
 ## Status
 
-Draft, milestone M1: hierarchical forward pass, local causal decoding and the
-recursive consistency loss, on a tiny configuration.
+Draft, milestone M3: hierarchical forward pass, local causal decoding, the
+recursive consistency loss, both generation schedules, and KV-cached decoding
+of the top-level encoder and local decoders, on a tiny configuration.
 
 ## Build and test
 
@@ -40,8 +41,8 @@ unaffected since its default build is CUDA/wgpu. Burn is on the latest
 
 ## Roadmap
 
-- M2: greedy HierGen/RecGen schedules and schedule-equivalence tests
-- M3: KV cache for the top-level encoder and local decoders
+- ~~M2: greedy HierGen/RecGen schedules and schedule-equivalence tests~~
+- ~~M3: KV cache for the top-level encoder and local decoders~~
 - M4: GGUF converter built on `../burn-vllm/crates/model-loader`
 
 See `docs/design.md` for details.

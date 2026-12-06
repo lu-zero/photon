@@ -3,7 +3,8 @@
 use burn_tensor::{Device, Tensor};
 
 use crate::{
-    block::{TransformerBlock, run_blocks},
+    attention::KvCache,
+    block::{TransformerBlock, run_blocks, run_blocks_cached},
     config::LevelConfig,
     layers::{Linear, RotaryEmbedding},
 };
@@ -49,6 +50,15 @@ pub struct LocalContextDecoder {
     pub blocks: Vec<TransformerBlock>,
     pub out_proj: Linear,
     pub rope: RotaryEmbedding,
+}
+
+/// Incremental state of one chunk in the local decoder.
+#[derive(Debug, Clone)]
+pub struct LocalDecoderCache {
+    caches: Vec<KvCache>,
+    offset: usize,
+    /// Prediction for the next state, from the latest position.
+    pub last: Tensor<1>,
 }
 
 impl LocalContextDecoder {
@@ -126,6 +136,36 @@ impl LocalContextDecoder {
         self.out_proj
             .forward(y.narrow(0, last, 1))
             .squeeze_dim::<1>(0)
+    }
+
+    /// Prefill the chunk prefix and return the state for the first step.
+    pub fn start(&self, prefix: &Tensor<2>) -> LocalDecoderCache {
+        assert_eq!(prefix.dims()[0], self.rank, "prefix must hold R_l vectors");
+        let mut caches = vec![KvCache::new(); self.blocks.len()];
+        let out = run_blocks_cached(&self.blocks, prefix.clone(), &self.rope, 0, &mut caches);
+        let last = out.narrow(0, self.rank - 1, 1);
+        let last = self.out_proj.forward(last).squeeze_dim::<1>(0);
+        LocalDecoderCache {
+            caches,
+            offset: self.rank,
+            last,
+        }
+    }
+
+    /// Feed one state and return the prediction for the following state.
+    pub fn step_cached(&self, cache: &mut LocalDecoderCache, input: Tensor<1>) -> Tensor<1> {
+        let offset = cache.offset;
+        let out = run_blocks_cached(
+            &self.blocks,
+            input.unsqueeze_dim::<2>(0),
+            &self.rope,
+            offset,
+            &mut cache.caches,
+        );
+        cache.offset += 1;
+        let last = self.out_proj.forward(out).squeeze_dim::<1>(0);
+        cache.last = last.clone();
+        last
     }
 }
 
@@ -226,6 +266,39 @@ mod tests {
                     .narrow(0, j, 1)
                     .squeeze_dim::<1>(0),
             );
+        }
+    }
+
+    #[test]
+    fn cached_steps_match_teacher_forcing() {
+        let device = crate::test_device();
+        let cfg = level(8, 2, 3);
+        let dec = LocalContextDecoder::new(&cfg, 4, 16, 1e-5, &device);
+        let prefix = Tensor::<3>::random([1, 2, 4], burn_tensor::Distribution::Default, &device);
+        let targets = Tensor::<2>::random([3, 4], burn_tensor::Distribution::Default, &device);
+
+        let full: Vec<f32> = dec
+            .forward_teacher(prefix.clone(), targets.clone())
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap();
+
+        let prefix = prefix.squeeze_dim::<2>(0);
+        let mut cache = dec.start(&prefix);
+        for j in 0..3 {
+            let got: Vec<f32> = cache.last.clone().into_data().try_to_vec::<f32>().unwrap();
+            for d in 0..4 {
+                assert!(
+                    (full[j * 4 + d] - got[d]).abs() < 1e-5,
+                    "cached step {j} dim {d}: {} vs {}",
+                    full[j * 4 + d],
+                    got[d]
+                );
+            }
+            if j + 1 < 3 {
+                let input = targets.clone().narrow(0, j, 1).squeeze_dim::<1>(0);
+                dec.step_cached(&mut cache, input);
+            }
         }
     }
 }
