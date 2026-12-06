@@ -1,0 +1,117 @@
+//! Bottom-up hierarchical encoder: context chunker + context encoder.
+
+use burn_tensor::{Device, Tensor};
+
+use crate::{
+    block::{TransformerBlock, run_blocks},
+    config::{ChunkerKind, LevelConfig},
+    layers::{Linear, RotaryEmbedding},
+};
+
+/// Maps a chunk of `C_l` fine states to one coarse summary.
+#[derive(Debug, Clone)]
+pub enum Chunker {
+    /// Concatenate and keep the wide vector.
+    Concat,
+    /// Concatenate and project.
+    Linear(Linear),
+}
+
+impl Chunker {
+    /// Apply the chunker to `[units * chunk_len, in_dim]`.
+    pub fn forward(&self, x: Tensor<2>, chunk_len: usize, out_dim: usize) -> Tensor<2> {
+        let [rows, in_dim] = x.dims();
+        assert_eq!(rows % chunk_len, 0, "sequence not divisible by chunk_len");
+        let chunks = rows / chunk_len;
+        let x = x.reshape([chunks, chunk_len * in_dim]);
+        match self {
+            Chunker::Concat => {
+                assert_eq!(chunk_len * in_dim, out_dim, "concat chunker width mismatch");
+                x
+            }
+            Chunker::Linear(linear) => linear.forward(x),
+        }
+    }
+}
+
+/// One encoder stage `E^(l) = F^(l) ∘ C^(l)`.
+#[derive(Debug, Clone)]
+pub struct EncoderLevel {
+    pub chunk_len: usize,
+    pub in_dim: usize,
+    pub out_dim: usize,
+    pub chunker: Chunker,
+    pub blocks: Vec<TransformerBlock>,
+    pub rope: RotaryEmbedding,
+}
+
+impl EncoderLevel {
+    /// Build a level. `max_units` sizes the RoPE table.
+    pub fn new(
+        cfg: &LevelConfig,
+        prev_hidden: usize,
+        max_units: usize,
+        norm_eps: f64,
+        device: &Device,
+    ) -> Self {
+        let chunker = match cfg.chunker {
+            ChunkerKind::Concat => Chunker::Concat,
+            ChunkerKind::Linear => Chunker::Linear(Linear::new(
+                cfg.chunk_len * prev_hidden,
+                cfg.hidden,
+                device,
+            )),
+        };
+        let blocks = (0..cfg.encoder_layers)
+            .map(|_| {
+                TransformerBlock::new(
+                    cfg.hidden,
+                    cfg.heads,
+                    cfg.ffn_hidden(),
+                    norm_eps,
+                    device,
+                )
+            })
+            .collect();
+        Self {
+            chunk_len: cfg.chunk_len,
+            in_dim: prev_hidden,
+            out_dim: cfg.hidden,
+            chunker,
+            blocks,
+            rope: RotaryEmbedding::new(cfg.head_dim(), max_units, cfg.rope_theta, device),
+        }
+    }
+
+    /// Compress `[M_{l-1}, D_{l-1}]` into `[M_l, D_l]`.
+    pub fn forward(&self, x: Tensor<2>) -> Tensor<2> {
+        let x = self.chunker.forward(x, self.chunk_len, self.out_dim);
+        run_blocks(&self.blocks, x, &self.rope, 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::LevelConfig;
+
+    #[test]
+    fn concat_chunker_groups_rows() {
+        let device = crate::test_device();
+        let chunker = Chunker::Concat;
+        let x = Tensor::<2>::from_floats([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0], [7.0, 8.0]], &device);
+        let y = chunker.forward(x, 2, 4);
+        let values: Vec<f32> = y.into_data().try_to_vec::<f32>().unwrap();
+        assert_eq!(values, vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+    }
+
+    #[test]
+    fn encoder_level_shapes() {
+        let device = crate::test_device();
+        let mut cfg = LevelConfig::new(2, 8, 2, 1, ChunkerKind::Concat);
+        cfg.encoder_layers = 2;
+        let level = EncoderLevel::new(&cfg, 4, 8, 1e-5, &device);
+        let x = Tensor::<2>::zeros([8, 4], &device);
+        assert_eq!(level.forward(x).dims(), [4, 8]);
+    }
+}

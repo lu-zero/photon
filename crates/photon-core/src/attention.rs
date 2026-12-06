@@ -1,0 +1,165 @@
+//! Multi-head causal attention and masks.
+
+use burn_tensor::{Device, Tensor, TensorData, activation};
+
+use crate::layers::{Linear, RotaryEmbedding};
+
+/// Large negative number used for masked attention scores.
+pub const MASK_VALUE: f32 = -1.0e9;
+
+/// Dense lower-triangular additive mask of shape `[1, seq, seq]`.
+pub fn causal_mask(seq: usize, device: &Device) -> Tensor<3> {
+    let mut data = vec![0.0f32; seq * seq];
+    for i in 0..seq {
+        for j in (i + 1)..seq {
+            data[i * seq + j] = MASK_VALUE;
+        }
+    }
+    Tensor::<2>::from_data(TensorData::new(data, [seq, seq]), device).reshape([1, seq, seq])
+}
+
+/// Additive mask that forbids attention across chunk boundaries.
+///
+/// Rows/columns are laid out as `[chunks, chunk_len]`. Within a chunk the mask
+/// is causal, so position `i` of chunk `g` attends only to positions `<= i` of
+/// the same chunk.
+pub fn block_causal_mask(chunks: usize, chunk_len: usize, device: &Device) -> Tensor<3> {
+    let seq = chunks * chunk_len;
+    let mut data = vec![MASK_VALUE; seq * seq];
+    for g in 0..chunks {
+        for i in 0..chunk_len {
+            for j in 0..=i {
+                let row = g * chunk_len + i;
+                let col = g * chunk_len + j;
+                data[row * seq + col] = 0.0;
+            }
+        }
+    }
+    Tensor::<2>::from_data(TensorData::new(data, [seq, seq]), device).reshape([1, seq, seq])
+}
+
+/// Standard multi-head self-attention with a causal mask.
+#[derive(Debug, Clone)]
+pub struct MultiHeadAttention {
+    pub qkv: Linear,
+    pub out: Linear,
+    pub heads: usize,
+    pub head_dim: usize,
+}
+
+impl MultiHeadAttention {
+    /// Build the fused QKV and output projections.
+    pub fn new(dim: usize, heads: usize, device: &Device) -> Self {
+        assert!(dim % heads == 0, "dim must be divisible by heads");
+        Self {
+            qkv: Linear::new(dim, 3 * dim, device),
+            out: Linear::new(dim, dim, device),
+            heads,
+            head_dim: dim / heads,
+        }
+    }
+
+    /// Apply causal self-attention to `[seq, dim]`.
+    pub fn forward(&self, x: Tensor<2>, rope: &RotaryEmbedding, rope_offset: usize) -> Tensor<2> {
+        let device = x.device();
+        let [seq, dim] = x.dims();
+        let qkv = self.qkv.forward(x);
+        let q = qkv.clone().narrow(1, 0, dim);
+        let k = qkv.clone().narrow(1, dim, dim);
+        let v = qkv.narrow(1, 2 * dim, dim);
+
+        let heads = self.heads;
+        let head_dim = self.head_dim;
+        let q = rope.apply(
+            q.reshape([seq, heads, head_dim]).swap_dims(0, 1),
+            rope_offset,
+        );
+        let k = rope.apply(
+            k.reshape([seq, heads, head_dim]).swap_dims(0, 1),
+            rope_offset,
+        );
+        let v = v.reshape([seq, heads, head_dim]).swap_dims(0, 1);
+
+        let scale = (head_dim as f32).sqrt();
+        let scores = q.matmul(k.swap_dims(1, 2)).div_scalar(scale);
+        let scores = scores.add(causal_mask(seq, &device));
+        let weights = activation::softmax(scores, 2);
+        let context = weights.matmul(v);
+        let merged = context.swap_dims(0, 1).reshape([seq, dim]);
+        self.out.forward(merged)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use burn_tensor::Distribution;
+
+    fn to_vec(t: Tensor<2>) -> Vec<f32> {
+        t.into_data().try_to_vec::<f32>().unwrap()
+    }
+
+    #[test]
+    fn causal_mask_is_lower_triangular() {
+        let device = crate::test_device();
+        let mask: Vec<f32> = causal_mask(3, &device).into_data().try_to_vec::<f32>().unwrap();
+        assert_eq!(mask, vec![
+            0.0, MASK_VALUE, MASK_VALUE, 0.0, 0.0, MASK_VALUE, 0.0, 0.0, 0.0
+        ]);
+    }
+
+    #[test]
+    fn block_mask_blocks_cross_chunk() {
+        let device = crate::test_device();
+        let mask: Vec<f32> = block_causal_mask(2, 2, &device)
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap();
+        // 4x4: rows 0-1 chunk 0, rows 2-3 chunk 1.
+        assert_eq!(mask[0 * 4 + 2], MASK_VALUE);
+        assert_eq!(mask[2 * 4 + 0], MASK_VALUE);
+        assert_eq!(mask[3 * 4 + 2], 0.0); // same chunk, past
+        assert_eq!(mask[2 * 4 + 3], MASK_VALUE); // same chunk, future
+    }
+
+    #[test]
+    fn attention_shape() {
+        let device = crate::test_device();
+        let attn = MultiHeadAttention::new(8, 2, &device);
+        let rope = RotaryEmbedding::new(4, 16, 10_000.0, &device);
+        let x = Tensor::<2>::random([5, 8], Distribution::Default, &device);
+        let y = attn.forward(x, &rope, 0);
+        assert_eq!(y.dims(), [5, 8]);
+    }
+
+    #[test]
+    fn attention_is_causal() {
+        let device = crate::test_device();
+        let attn = MultiHeadAttention::new(8, 2, &device);
+        let rope = RotaryEmbedding::new(4, 16, 10_000.0, &device);
+        let base: Vec<f32> = (0..40).map(|i| (i as f32 * 0.01).sin()).collect();
+        let mut perturbed = base.clone();
+        // Change the last token only.
+        perturbed[4 * 8] += 10.0;
+
+        let a = to_vec(attn.forward(
+            Tensor::<2>::from_data(TensorData::new(base, [5, 8]), &device),
+            &rope,
+            0,
+        ));
+        let b = to_vec(attn.forward(
+            Tensor::<2>::from_data(TensorData::new(perturbed, [5, 8]), &device),
+            &rope,
+            0,
+        ));
+        for pos in 0..4 {
+            for d in 0..8 {
+                let i = pos * 8 + d;
+                assert!(
+                    (a[i] - b[i]).abs() < 1e-5,
+                    "future token changed output at position {pos}"
+                );
+            }
+        }
+    }
+}

@@ -1,0 +1,275 @@
+//! Model configuration and validation.
+
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+/// Default RoPE base used by LLaMA-style models.
+pub const DEFAULT_ROPE_THETA: f32 = 10_000.0;
+/// Default RMSNorm epsilon.
+pub const DEFAULT_NORM_EPS: f64 = 1e-5;
+
+/// A configuration error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigError(pub String);
+
+impl ConfigError {
+    fn new(msg: impl Into<String>) -> Self {
+        Self(msg.into())
+    }
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+/// How a level's context chunker maps `C_l` fine states into one summary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChunkerKind {
+    /// Concatenate the chunk and keep the result (`D_l = C_l * D_{l-1}`).
+    Concat,
+    /// Concatenate the chunk and project it (`D_l` is free).
+    Linear,
+}
+
+/// Per-level architecture knobs. `levels[i]` is the paper's level `l = i + 1`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LevelConfig {
+    /// `C_l`: how many level-`l-1` units make one level-`l` unit.
+    pub chunk_len: usize,
+    /// `D_l`: hidden width of the level-`l` encoder/decoder.
+    pub hidden: usize,
+    /// Number of attention heads used inside this level.
+    pub heads: usize,
+    /// `R_l`: conditioning vectors produced by the converter.
+    pub converter_rank: usize,
+    /// Transformer blocks in the context encoder `F^(l)`.
+    pub encoder_layers: usize,
+    /// Transformer blocks in the local decoder `G^(l)`.
+    pub decoder_layers: usize,
+    /// SwiGLU feed-forward expansion factor.
+    pub ffn_mult: usize,
+    /// Chunker instantiation.
+    pub chunker: ChunkerKind,
+    /// RoPE base.
+    pub rope_theta: f32,
+}
+
+impl LevelConfig {
+    /// A level with sensible defaults (`ffn_mult = 4`, RoPE base 10k).
+    pub fn new(
+        chunk_len: usize,
+        hidden: usize,
+        heads: usize,
+        converter_rank: usize,
+        chunker: ChunkerKind,
+    ) -> Self {
+        Self {
+            chunk_len,
+            hidden,
+            heads,
+            converter_rank,
+            encoder_layers: 1,
+            decoder_layers: 1,
+            ffn_mult: 4,
+            chunker,
+            rope_theta: DEFAULT_ROPE_THETA,
+        }
+    }
+
+    /// Head width, `D_l / heads`.
+    pub fn head_dim(&self) -> usize {
+        self.hidden / self.heads
+    }
+
+    /// Hidden width of the SwiGLU feed-forward.
+    pub fn ffn_hidden(&self) -> usize {
+        self.ffn_mult * self.hidden
+    }
+}
+
+/// Whole-model configuration.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PhotonConfig {
+    /// Vocabulary size.
+    pub vocab: usize,
+    /// `D_0`: token embedding width.
+    pub d_model: usize,
+    /// Longest supported token sequence.
+    pub max_seq_len: usize,
+    /// Levels, bottom (level 1) first.
+    pub levels: Vec<LevelConfig>,
+    /// `beta`: weight of the recursive consistency loss.
+    pub recursive_weight: f64,
+    /// RMSNorm epsilon.
+    pub norm_eps: f64,
+}
+
+impl PhotonConfig {
+    /// Build a config with `recursive_weight = 0.3` and the default epsilon.
+    pub fn new(vocab: usize, d_model: usize, max_seq_len: usize, levels: Vec<LevelConfig>) -> Self {
+        Self {
+            vocab,
+            d_model,
+            max_seq_len,
+            levels,
+            recursive_weight: 0.3,
+            norm_eps: DEFAULT_NORM_EPS,
+        }
+    }
+
+    /// Number of hierarchy levels, `L`.
+    pub fn levels(&self) -> usize {
+        self.levels.len()
+    }
+
+    /// Hidden width entering level `l` (1-based): `D_{l-1}`.
+    pub fn input_hidden(&self, level: usize) -> usize {
+        if level <= 1 {
+            self.d_model
+        } else {
+            self.levels[level - 2].hidden
+        }
+    }
+
+    /// Cumulative compression `Ĉ_l` (1-based level).
+    pub fn cumulative_chunk(&self, level: usize) -> usize {
+        self.levels[..level].iter().map(|l| l.chunk_len).product()
+    }
+
+    /// Validate structural invariants.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.vocab == 0 {
+            return Err(ConfigError::new("vocab must be non-zero"));
+        }
+        if self.d_model == 0 {
+            return Err(ConfigError::new("d_model must be non-zero"));
+        }
+        if self.levels.is_empty() {
+            return Err(ConfigError::new("at least one level is required"));
+        }
+        if self.max_seq_len == 0 {
+            return Err(ConfigError::new("max_seq_len must be non-zero"));
+        }
+        if !self.recursive_weight.is_finite() || self.recursive_weight < 0.0 {
+            return Err(ConfigError::new("recursive_weight must be finite and >= 0"));
+        }
+        if !(self.norm_eps.is_finite() && self.norm_eps > 0.0) {
+            return Err(ConfigError::new("norm_eps must be finite and > 0"));
+        }
+
+        for (i, level) in self.levels.iter().enumerate() {
+            let l = i + 1;
+            let prev = self.input_hidden(l);
+            if level.chunk_len == 0 {
+                return Err(ConfigError::new(format!("level {l}: chunk_len must be non-zero")));
+            }
+            if level.hidden == 0 || level.heads == 0 || level.converter_rank == 0 {
+                return Err(ConfigError::new(format!(
+                    "level {l}: hidden, heads and converter_rank must be non-zero"
+                )));
+            }
+            if level.hidden % level.heads != 0 {
+                return Err(ConfigError::new(format!(
+                    "level {l}: hidden ({}) must be divisible by heads ({})",
+                    level.hidden, level.heads
+                )));
+            }
+            if level.head_dim() % 2 != 0 {
+                return Err(ConfigError::new(format!(
+                    "level {l}: head_dim ({}) must be even for RoPE",
+                    level.head_dim()
+                )));
+            }
+            if level.encoder_layers == 0 || level.decoder_layers == 0 {
+                return Err(ConfigError::new(format!(
+                    "level {l}: encoder_layers and decoder_layers must be non-zero"
+                )));
+            }
+            if level.ffn_mult == 0 {
+                return Err(ConfigError::new(format!("level {l}: ffn_mult must be non-zero")));
+            }
+            if !(level.rope_theta.is_finite() && level.rope_theta > 0.0) {
+                return Err(ConfigError::new(format!(
+                    "level {l}: rope_theta must be finite and > 0"
+                )));
+            }
+            if level.chunker == ChunkerKind::Concat && level.hidden != level.chunk_len * prev {
+                return Err(ConfigError::new(format!(
+                    "level {l}: concat chunker needs hidden = chunk_len * input_hidden = {} * {} = {}",
+                    level.chunk_len,
+                    prev,
+                    level.chunk_len * prev
+                )));
+            }
+        }
+
+        let total = self.cumulative_chunk(self.levels());
+        if self.max_seq_len % total != 0 {
+            return Err(ConfigError::new(format!(
+                "max_seq_len ({}) must be divisible by the top-level compression ({total})",
+                self.max_seq_len
+            )));
+        }
+        Ok(())
+    }
+
+    /// A tiny two-level config used by tests and the demo binary.
+    pub fn tiny() -> Self {
+        let mut first = LevelConfig::new(2, 16, 2, 2, ChunkerKind::Concat);
+        first.ffn_mult = 2;
+        let mut second = LevelConfig::new(2, 16, 2, 2, ChunkerKind::Linear);
+        second.ffn_mult = 2;
+        let config = Self::new(64, 8, 16, vec![first, second]);
+        debug_assert!(config.validate().is_ok());
+        config
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tiny_is_valid() {
+        let config = PhotonConfig::tiny();
+        config.validate().unwrap();
+        assert_eq!(config.levels(), 2);
+        assert_eq!(config.cumulative_chunk(1), 2);
+        assert_eq!(config.cumulative_chunk(2), 4);
+    }
+
+    #[test]
+    fn concat_chunker_must_match_width() {
+        let mut config = PhotonConfig::tiny();
+        config.levels[0].hidden = 15;
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn max_seq_len_must_be_divisible() {
+        let mut config = PhotonConfig::tiny();
+        config.max_seq_len = 15;
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn heads_must_divide_hidden() {
+        let mut config = PhotonConfig::tiny();
+        config.levels[0].heads = 3;
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn json_round_trip() {
+        let config = PhotonConfig::tiny();
+        let json = serde_json::to_string(&config).unwrap();
+        let back: PhotonConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(config, back);
+    }
+}

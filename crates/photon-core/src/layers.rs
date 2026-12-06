@@ -1,0 +1,197 @@
+//! Small differentiable layers used by the PHOTON blocks.
+//!
+//! The draft keeps layers as plain structs of tensors instead of deriving
+//! Burn's `Module`: there is no training loop or recorder yet, and the GGUF
+//! converter will assign weights directly.
+
+use burn_tensor::{Device, Distribution, Tensor, TensorData, activation};
+
+/// A dense affine map, `y = x W + b`.
+#[derive(Debug, Clone)]
+pub struct Linear {
+    pub weight: Tensor<2>,
+    pub bias: Tensor<1>,
+}
+
+impl Linear {
+    /// Create a layer with Kaiming-normal weights and a zero bias.
+    pub fn new(in_dim: usize, out_dim: usize, device: &Device) -> Self {
+        let std = (2.0 / (in_dim + out_dim) as f64).sqrt();
+        let weight = Tensor::<2>::random(
+            [in_dim, out_dim],
+            Distribution::Normal(0.0, std),
+            device,
+        );
+        let bias = Tensor::<1>::zeros([out_dim], device);
+        Self { weight, bias }
+    }
+
+    /// A layer with explicit weights.
+    pub fn from_parts(weight: Tensor<2>, bias: Tensor<1>) -> Self {
+        Self { weight, bias }
+    }
+
+    /// Apply to a rank-2 tensor.
+    pub fn forward(&self, x: Tensor<2>) -> Tensor<2> {
+        let bias = self.bias.clone().unsqueeze_dim::<2>(0);
+        x.matmul(self.weight.clone()).add(bias)
+    }
+}
+
+/// Root-mean-square layer normalization over the last dimension.
+#[derive(Debug, Clone)]
+pub struct RmsNorm {
+    pub gamma: Tensor<1>,
+    pub eps: f64,
+}
+
+impl RmsNorm {
+    /// Initialize the scale to one.
+    pub fn new(dim: usize, eps: f64, device: &Device) -> Self {
+        Self {
+            gamma: Tensor::<1>::ones([dim], device),
+            eps,
+        }
+    }
+
+    /// Normalize a rank-2 tensor.
+    pub fn forward(&self, x: Tensor<2>) -> Tensor<2> {
+        let mean_sq = x.clone().powf_scalar(2.0).mean_dim(1);
+        let denom = mean_sq.add_scalar(self.eps).sqrt();
+        let normed = x.div(denom);
+        let gamma = self.gamma.clone().unsqueeze_dim::<2>(0);
+        normed.mul(gamma)
+    }
+}
+
+/// SwiGLU feed-forward network.
+#[derive(Debug, Clone)]
+pub struct FeedForward {
+    pub gate: Linear,
+    pub up: Linear,
+    pub down: Linear,
+}
+
+impl FeedForward {
+    /// Build the three projections.
+    pub fn new(dim: usize, hidden: usize, device: &Device) -> Self {
+        Self {
+            gate: Linear::new(dim, hidden, device),
+            up: Linear::new(dim, hidden, device),
+            down: Linear::new(hidden, dim, device),
+        }
+    }
+
+    /// Apply the block.
+    pub fn forward(&self, x: Tensor<2>) -> Tensor<2> {
+        let gate = activation::silu(self.gate.forward(x.clone()));
+        let up = self.up.forward(x);
+        self.down.forward(gate.mul(up))
+    }
+}
+
+/// Rotary position embeddings, precomputed for a maximum sequence length.
+#[derive(Debug, Clone)]
+pub struct RotaryEmbedding {
+    cos: Tensor<2>,
+    sin: Tensor<2>,
+    head_dim: usize,
+}
+
+impl RotaryEmbedding {
+    /// Precompute `cos`/`sin` tables of shape `[max_seq, head_dim / 2]`.
+    pub fn new(head_dim: usize, max_seq: usize, theta: f32, device: &Device) -> Self {
+        assert!(head_dim % 2 == 0, "RoPE needs an even head_dim");
+        let half = head_dim / 2;
+        let inv_freq: Vec<f32> = (0..half)
+            .map(|i| 1.0 / theta.powf(2.0 * i as f32 / head_dim as f32))
+            .collect();
+        let mut cos = Vec::with_capacity(max_seq * half);
+        let mut sin = Vec::with_capacity(max_seq * half);
+        for pos in 0..max_seq {
+            for &freq in &inv_freq {
+                let angle = pos as f32 * freq;
+                cos.push(angle.cos());
+                sin.push(angle.sin());
+            }
+        }
+        Self {
+            cos: Tensor::<2>::from_data(TensorData::new(cos, [max_seq, half]), device),
+            sin: Tensor::<2>::from_data(TensorData::new(sin, [max_seq, half]), device),
+            head_dim,
+        }
+    }
+
+    /// Rotate `[heads, seq, head_dim]` queries/keys starting at position `offset`.
+    pub fn apply(&self, x: Tensor<3>, offset: usize) -> Tensor<3> {
+        let [heads, seq, head_dim] = x.dims();
+        assert_eq!(head_dim, self.head_dim, "RoPE head_dim mismatch");
+        let half = head_dim / 2;
+        let x = x.reshape([heads, seq, half, 2]);
+        let x_even = x.clone().narrow(3, 0, 1);
+        let x_odd = x.narrow(3, 1, 1);
+        let cos = self
+            .cos
+            .clone()
+            .narrow(0, offset, seq)
+            .reshape([1, seq, half, 1]);
+        let sin = self
+            .sin
+            .clone()
+            .narrow(0, offset, seq)
+            .reshape([1, seq, half, 1]);
+        let even = x_even.clone().mul(cos.clone()).sub(x_odd.clone().mul(sin.clone()));
+        let odd = x_even.mul(sin).add(x_odd.mul(cos));
+        Tensor::cat(vec![even, odd], 3).reshape([heads, seq, head_dim])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linear_shape() {
+        let device = crate::test_device();
+        let layer = Linear::new(4, 7, &device);
+        let y = layer.forward(Tensor::<2>::zeros([3, 4], &device));
+        assert_eq!(y.dims(), [3, 7]);
+    }
+
+    #[test]
+    fn rms_norm_has_unit_rms_before_scale() {
+        let device = crate::test_device();
+        let norm = RmsNorm::new(4, 1e-5, &device);
+        let x = Tensor::<2>::from_floats([[3.0, 4.0, 0.0, 0.0]], &device);
+        let y = norm.forward(x);
+        let values: Vec<f32> = y.into_data().try_to_vec::<f32>().unwrap();
+        let rms = (values.iter().map(|v| v * v).sum::<f32>() / 4.0).sqrt();
+        assert!((rms - 1.0).abs() < 1e-4, "rms = {rms}");
+    }
+
+    #[test]
+    fn rope_preserves_norm() {
+        let device = crate::test_device();
+        let rope = RotaryEmbedding::new(4, 8, 10_000.0, &device);
+        let x = Tensor::<3>::from_floats([[[1.0, 2.0, 3.0, 4.0], [0.5, -1.0, 0.0, 2.0]]], &device);
+        let y = rope.apply(x.clone(), 2);
+        let xs: Vec<f32> = x.into_data().try_to_vec::<f32>().unwrap();
+        let ys: Vec<f32> = y.into_data().try_to_vec::<f32>().unwrap();
+        let nx: f32 = xs.iter().map(|v| v * v).sum();
+        let ny: f32 = ys.iter().map(|v| v * v).sum();
+        assert!((nx - ny).abs() < 1e-4, "{nx} vs {ny}");
+    }
+
+    #[test]
+    fn rope_position_zero_is_identity() {
+        let device = crate::test_device();
+        let rope = RotaryEmbedding::new(4, 8, 10_000.0, &device);
+        let x = Tensor::<3>::from_floats([[[1.0, 2.0, 3.0, 4.0]]], &device);
+        let y = rope.apply(x.clone(), 0);
+        let xs: Vec<f32> = x.into_data().try_to_vec::<f32>().unwrap();
+        let ys: Vec<f32> = y.into_data().try_to_vec::<f32>().unwrap();
+        for (a, b) in xs.iter().zip(&ys) {
+            assert!((a - b).abs() < 1e-5);
+        }
+    }
+}

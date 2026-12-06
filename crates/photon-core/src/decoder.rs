@@ -1,0 +1,231 @@
+//! Top-down hierarchical decoder: context converter + local causal decoder.
+
+use burn_tensor::{Device, Tensor};
+
+use crate::{
+    block::{TransformerBlock, run_blocks},
+    config::LevelConfig,
+    layers::{Linear, RotaryEmbedding},
+};
+
+/// Expands one level-`l` latent into `R_l` conditioning vectors of width
+/// `D_{l-1}`.
+#[derive(Debug, Clone)]
+pub struct ContextConverter {
+    pub linear: Linear,
+    pub rank: usize,
+    pub out_dim: usize,
+}
+
+impl ContextConverter {
+    /// Build the converter.
+    pub fn new(cfg: &LevelConfig, out_dim: usize, device: &Device) -> Self {
+        Self {
+            linear: Linear::new(cfg.hidden, cfg.converter_rank * out_dim, device),
+            rank: cfg.converter_rank,
+            out_dim,
+        }
+    }
+
+    /// `[units, D_l] -> [units, R_l, D_{l-1}]`.
+    pub fn forward(&self, x: Tensor<2>) -> Tensor<3> {
+        let units = x.dims()[0];
+        self.linear
+            .forward(x)
+            .reshape([units, self.rank, self.out_dim])
+    }
+}
+
+/// The chunk-local causal decoder `G^(l)`.
+///
+/// It is a next-state predictor: given `[prefix; x_0, ..., x_{j-1}]`, the
+/// output at position `R_l + j - 1` predicts `x_j`. During teacher forcing we
+/// feed the whole chunk and read the `C_l` predictions starting at `R_l - 1`.
+#[derive(Debug, Clone)]
+pub struct LocalContextDecoder {
+    pub rank: usize,
+    pub chunk_len: usize,
+    pub dim: usize,
+    pub blocks: Vec<TransformerBlock>,
+    pub out_proj: Linear,
+    pub rope: RotaryEmbedding,
+}
+
+impl LocalContextDecoder {
+    /// Build the decoder.
+    pub fn new(
+        cfg: &LevelConfig,
+        out_dim: usize,
+        max_seq: usize,
+        norm_eps: f64,
+        device: &Device,
+    ) -> Self {
+        let blocks = (0..cfg.decoder_layers)
+            .map(|_| {
+                TransformerBlock::new(
+                    out_dim,
+                    cfg.heads,
+                    cfg.ffn_mult * out_dim,
+                    norm_eps,
+                    device,
+                )
+            })
+            .collect();
+        assert_eq!(out_dim % cfg.heads, 0, "heads must divide the level width");
+        Self {
+            rank: cfg.converter_rank,
+            chunk_len: cfg.chunk_len,
+            dim: out_dim,
+            blocks,
+            out_proj: Linear::new(out_dim, out_dim, device),
+            rope: RotaryEmbedding::new(out_dim / cfg.heads, max_seq, cfg.rope_theta, device),
+        }
+    }
+
+    /// Teacher-forced reconstruction of `[units * C_l, dim]` targets.
+    ///
+    /// `prefix` is `[units, R_l, dim]` and `targets` is `[units * C_l, dim]`.
+    /// Returns the reconstructed targets with the same shape.
+    pub fn forward_teacher(&self, prefix: Tensor<3>, targets: Tensor<2>) -> Tensor<2> {
+        let [units, rank, dim] = prefix.dims();
+        assert_eq!(rank, self.rank);
+        assert_eq!(dim, self.dim);
+        let [rows, target_dim] = targets.dims();
+        assert_eq!(target_dim, self.dim);
+        assert_eq!(rows, units * self.chunk_len);
+
+        let targets = targets.reshape([units, self.chunk_len, self.dim]);
+        let mut outs = Vec::with_capacity(units);
+        for g in 0..units {
+            let prefix_g = prefix.clone().narrow(0, g, 1).squeeze_dim::<2>(0);
+            let target_g = targets.clone().narrow(0, g, 1).squeeze_dim::<2>(0);
+            let seq = Tensor::cat(vec![prefix_g, target_g], 0);
+            let y = run_blocks(&self.blocks, seq, &self.rope, 0);
+            // Position R-1 predicts x_0, ..., position R+C-2 predicts x_{C-1}.
+            let pred = y.narrow(0, self.rank - 1, self.chunk_len);
+            outs.push(pred);
+        }
+        let out = Tensor::<2>::stack::<3>(outs, 0).reshape([rows, self.dim]);
+        self.out_proj.forward(out)
+    }
+
+    /// One autoregressive step: predict the next state from the prefix and the
+    /// states decoded so far.
+    ///
+    /// `decoded` holds `j < C_l` previously produced states. Returns `[dim]`.
+    pub fn step(&self, prefix: &Tensor<2>, decoded: &[Tensor<1>]) -> Tensor<1> {
+        assert!(decoded.len() < self.chunk_len, "chunk is already complete");
+        let seq = if decoded.is_empty() {
+            prefix.clone()
+        } else {
+            let past = Tensor::stack(decoded.to_vec(), 0);
+            Tensor::cat(vec![prefix.clone(), past], 0)
+        };
+        let last = seq.dims()[0] - 1;
+        let y = run_blocks(&self.blocks, seq, &self.rope, 0);
+        self.out_proj
+            .forward(y.narrow(0, last, 1))
+            .squeeze_dim::<1>(0)
+    }
+}
+
+/// One decoder stage `D^(l) = G^(l) ∘ U^(l)`.
+#[derive(Debug, Clone)]
+pub struct DecoderLevel {
+    pub converter: ContextConverter,
+    pub local: LocalContextDecoder,
+}
+
+impl DecoderLevel {
+    /// Build the level.
+    pub fn new(
+        cfg: &LevelConfig,
+        out_dim: usize,
+        max_seq: usize,
+        norm_eps: f64,
+        device: &Device,
+    ) -> Self {
+        Self {
+            converter: ContextConverter::new(cfg, out_dim, device),
+            local: LocalContextDecoder::new(cfg, out_dim, max_seq, norm_eps, device),
+        }
+    }
+
+    /// Teacher-forced reconstruction.
+    pub fn forward_teacher(
+        &self,
+        prev_latents: Tensor<2>,
+        targets: Tensor<2>,
+    ) -> Tensor<2> {
+        let prefix = self.converter.forward(prev_latents);
+        self.local.forward_teacher(prefix, targets)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{ChunkerKind, LevelConfig};
+
+    fn level(dim: usize, rank: usize, chunk: usize) -> LevelConfig {
+        let mut cfg = LevelConfig::new(chunk, dim, 2, rank, ChunkerKind::Linear);
+        cfg.ffn_mult = 2;
+        cfg
+    }
+
+    #[test]
+    fn converter_shape() {
+        let device = crate::test_device();
+        let cfg = level(8, 3, 2);
+        let conv = ContextConverter::new(&cfg, 4, &device);
+        let u = conv.forward(Tensor::<2>::zeros([5, 8], &device));
+        assert_eq!(u.dims(), [5, 3, 4]);
+    }
+
+    #[test]
+    fn local_decoder_teacher_shape() {
+        let device = crate::test_device();
+        let cfg = level(8, 3, 2);
+        let dec = LocalContextDecoder::new(&cfg, 4, 16, 1e-5, &device);
+        let prefix = Tensor::<3>::zeros([5, 3, 4], &device);
+        let targets = Tensor::<2>::zeros([10, 4], &device);
+        assert_eq!(dec.forward_teacher(prefix, targets).dims(), [10, 4]);
+    }
+
+    #[test]
+    fn generation_step_matches_teacher_forcing() {
+        let device = crate::test_device();
+        let cfg = level(8, 2, 3);
+        let dec = LocalContextDecoder::new(&cfg, 4, 16, 1e-5, &device);
+        let prefix = Tensor::<3>::random([1, 2, 4], burn_tensor::Distribution::Default, &device);
+        let targets = Tensor::<2>::random([3, 4], burn_tensor::Distribution::Default, &device);
+
+        let full: Vec<f32> = dec
+            .forward_teacher(prefix.clone(), targets.clone())
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap();
+
+        let prefix2 = prefix.squeeze_dim::<2>(0);
+        let mut decoded: Vec<Tensor<1>> = Vec::new();
+        for j in 0..3 {
+            let pred = dec.step(&prefix2, &decoded);
+            let got: Vec<f32> = pred.clone().into_data().try_to_vec::<f32>().unwrap();
+            for d in 0..4 {
+                assert!(
+                    (full[j * 4 + d] - got[d]).abs() < 1e-5,
+                    "step {j} dim {d}: {} vs {}",
+                    full[j * 4 + d],
+                    got[d]
+                );
+            }
+            // Teacher forcing feeds the ground-truth prefix, not the prediction.
+            decoded.push(
+                targets
+                    .clone()
+                    .narrow(0, j, 1)
+                    .squeeze_dim::<1>(0),
+            );
+        }
+    }
+}
