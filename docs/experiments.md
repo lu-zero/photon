@@ -84,3 +84,33 @@ initialization, not with a conversion.
   for the converter, start latents and output projections.
 - Only then consider distillation or training. Weight transfer alone is not a
   quality path.
+
+## Related MIT implementations
+
+README-level review on 2026-12-07. All three ship the standard MIT text with no
+additional restrictions, but they are independent projects with their own
+provenance; read them for ideas, do not paste their code in.
+
+- **nj-1015/OpenPHOTON** is the most relevant. It converts Qwen3-0.6B by
+  slicing 28 layers 7/7/7/7 across `enc1 -> enc2 -> dec2 -> dec1`, attaching
+  two chunkers and two converters, then distilling in stages: S1 per-block
+  hidden-state matching, S2 composed forward plus reconstruction loss, S3
+  logit/KL distillation. Its reported teacher-gap goes 33.3x (S1) -> 20.5x
+  (S2) -> ~7x (S3). That is evidence that weight mapping alone is insufficient,
+  and that even staged distillation leaves a large quality gap.
+- **arumada-5u/verify-photon** is the best paper-alignment checklist. It is an
+  HF Transformers-compatible implementation that documents where the paper is
+  ambiguous: `R_l = 2` is inferred from the appendix parameter counts, the
+  paper uses "HierGen" in two non-equivalent senses, and public logits must
+  follow the shifted causal-LM contract even though internal states follow the
+  reconstruction convention. Its tiny-scale result has PHOTON at 2.09x the
+  vanilla perplexity under the paper's parameterization (single seed), which is
+  a useful counterweight to efficiency claims.
+- **Kewton/photon-mlx** is mostly an MLX-based multi-turn RAG application
+  (RepoRAG) with a PHOTON-style hierarchical working memory. It is less useful
+  for the Qwen conversion question than the other two.
+
+The immediate use of these references is a paper-fidelity checklist, not a new
+weight-mapping trick: fix the logits shift contract and the `R_l` choice first,
+then run the oracle-prefix bound, then decide whether staged distillation is
+worth it.
