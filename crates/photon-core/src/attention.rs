@@ -300,6 +300,58 @@ mod tests {
     }
 
     #[test]
+    fn gqa_matches_a_naive_single_token_reference() {
+        let device = crate::test_device();
+        let attn = MultiHeadAttention::with_gqa(8, 4, 2, 2, &device);
+        let rope = RotaryEmbedding::new(2, 4, 10_000.0, &device);
+        let x = Tensor::<2>::from_data(
+            TensorData::new(vec![0.5, -1.0, 2.0, 0.25, -0.75, 1.5, 0.1, -0.3], [1, 8]),
+            &device,
+        );
+        let got = to_vec(attn.forward(x.clone(), &rope, 0));
+
+        fn values<const D: usize>(t: Tensor<D>) -> Vec<f32> {
+            t.into_data().try_to_vec().unwrap()
+        }
+        let x = values(x);
+        let wqkv = values(attn.qkv.weight.clone());
+        let bqkv = values(attn.qkv.bias.clone());
+        let wout = values(attn.out.weight.clone());
+        let bout = values(attn.out.bias.clone());
+
+        let heads = 4;
+        let kv_heads = 2;
+        let head_dim = 2;
+        let q_dim = heads * head_dim;
+        let kv_dim = kv_heads * head_dim;
+        let qkv_cols = q_dim + 2 * kv_dim;
+        let mut qkv = vec![0.0f32; qkv_cols];
+        for (o, value) in qkv.iter_mut().enumerate() {
+            *value = bqkv[o] + (0..8).map(|i| x[i] * wqkv[i * qkv_cols + o]).sum::<f32>();
+        }
+
+        // One token has a single key, so softmax is 1 and the context is the
+        // value of the matching KV head.
+        let mut context = vec![0.0f32; q_dim];
+        for h in 0..heads {
+            let kv = h * kv_heads / heads;
+            for d in 0..head_dim {
+                context[h * head_dim + d] = qkv[q_dim + kv_dim + kv * head_dim + d];
+            }
+        }
+        let mut expected = vec![0.0f32; 8];
+        for (o, value) in expected.iter_mut().enumerate() {
+            *value = bout[o]
+                + (0..q_dim)
+                    .map(|i| context[i] * wout[i * 8 + o])
+                    .sum::<f32>();
+        }
+        for (a, b) in got.iter().zip(&expected) {
+            assert!((a - b).abs() < 1e-5, "{a} vs {b}");
+        }
+    }
+
+    #[test]
     fn gqa_cached_attention_matches_full_recompute() {
         let device = crate::test_device();
         let attn = MultiHeadAttention::with_gqa(8, 4, 2, 2, &device);

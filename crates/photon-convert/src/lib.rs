@@ -569,9 +569,10 @@ fn identity_entry(dim: usize) -> TensorEntry {
 /// Best-effort warm start for a Qwen3.5 dense decoder.
 ///
 /// Norms and the SwiGLU feed-forward map directly (the FFN is zero-padded to
-/// PHOTON's width, which preserves its function). Attention is adapted
-/// head-by-head: Qwen's interleaved q/gate projection keeps only the q half,
-/// and GQA key/value heads are repeated to PHOTON's head count. The chunker,
+/// PHOTON's width, which preserves its function). Attention keeps Qwen's
+/// grouped-query layout and partial RoPE; the interleaved q/gate projection
+/// contributes only its q half. Encoder levels take the earliest source
+/// layers, then decoder levels take the latest ones top-down. The chunker,
 /// converter and output projection have no source counterpart and get
 /// structured averaging/copy initializers. This is an initialization, not a
 /// trained PHOTON checkpoint.
@@ -600,7 +601,23 @@ fn qwen35_warm_conversion(
     tensors.insert(names::TOKEN_EMBED.to_string(), embed);
     consumed.push(names::TOKEN_EMBED.to_string());
 
+    // Early layers feed the bottom-up encoder; later layers feed the top-down
+    // decoder, starting at the coarsest level.
+    let mut block_layers = BTreeMap::new();
     let mut slot = 0usize;
+    for l in 1..=config.levels() {
+        for b in 0..config.levels[l - 1].encoder_layers {
+            block_layers.insert((l, "enc", b), layers[slot % layers.len()]);
+            slot += 1;
+        }
+    }
+    for l in (1..=config.levels()).rev() {
+        for b in 0..config.levels[l - 1].decoder_layers {
+            block_layers.insert((l, "dec", b), layers[slot % layers.len()]);
+            slot += 1;
+        }
+    }
+
     for l in 1..=config.levels() {
         let cfg = config.levels[l - 1].clone();
         let prev = config.input_hidden(l);
@@ -622,8 +639,7 @@ fn qwen35_warm_conversion(
         }
 
         for b in 0..cfg.encoder_layers {
-            let layer = layers[slot % layers.len()];
-            slot += 1;
+            let layer = block_layers[&(l, "enc", b)];
             map_qwen_block(
                 gguf,
                 layer,
@@ -648,8 +664,7 @@ fn qwen35_warm_conversion(
         );
 
         for b in 0..cfg.decoder_layers {
-            let layer = layers[slot % layers.len()];
-            slot += 1;
+            let layer = block_layers[&(l, "dec", b)];
             map_qwen_block(
                 gguf,
                 layer,

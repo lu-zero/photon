@@ -207,6 +207,19 @@ mod tests {
     }
 
     #[test]
+    fn partial_rope_rotates_the_prefix() {
+        let device = crate::test_device();
+        let rope = RotaryEmbedding::with_rotary_dim(4, 2, 8, 10_000.0, &device);
+        let x = Tensor::<3>::from_floats([[[1.0, 2.0, 3.0, 4.0]]], &device);
+        let y: Vec<f32> = rope.apply(x, 1).into_data().try_to_vec().unwrap();
+        let (sin, cos) = 1.0f32.sin_cos();
+        assert!((y[0] - (cos - 2.0 * sin)).abs() < 1e-5, "{}", y[0]);
+        assert!((y[1] - (sin + 2.0 * cos)).abs() < 1e-5, "{}", y[1]);
+        assert_eq!(y[2], 3.0);
+        assert_eq!(y[3], 4.0);
+    }
+
+    #[test]
     fn partial_rope_leaves_the_tail_unchanged() {
         let device = crate::test_device();
         let rope = RotaryEmbedding::with_rotary_dim(4, 2, 8, 10_000.0, &device);
