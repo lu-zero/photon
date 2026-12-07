@@ -29,6 +29,7 @@ in `docs/experiments.md`.
 ```text
 docs/design.md        architecture notes, decisions and milestones
 docs/experiments.md   incidental experiments and their measurements
+docs/paper-fidelity.md comparison with an independent paper verification
 crates/model-loader   vendored GGUF/GGML loader (MIT, from burn-vllm)
 crates/photon-core    config, chunking, encoder/decoder, losses, generation, bundles
 crates/photon-cli     tiny demo binary

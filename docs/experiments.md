@@ -41,19 +41,24 @@ cargo run -p photon-convert -- convert \
 
 The comparison used the prompt `The quick brown fox jumps over the lazy dog.`
 Token ids: `760 3841 13477 37550 33075 888 279 15217 5388 13`.
-PHOTON pads to 16 tokens and row 9 is the last prompt position.
+PHOTON pads to 16 tokens. Internal row `t` predicts token `t`, so the
+next-token logits after the 10-token prompt are row 10, not row 9. The earlier
+row-9 numbers (0.141 and 0.282) were misaligned and are discarded; see
+[paper-fidelity.md](paper-fidelity.md).
 
-| Run | Cosine | MSE | Top-1 | Top-5 overlap |
-| --- | ---: | ---: | --- | --- |
-| Qwen oracle vs PHOTON, initial layer order | 0.141 | 13.11 | disagree | 0/5 |
-| Qwen oracle vs PHOTON, encoder-first order | 0.282 | 12.92 | disagree | 0/5 |
-| Qwen oracle vs no-hierarchy bigram baseline | 0.808 | n/a | disagree | n/a |
+| Run | Row | Cosine | MSE | Top-1 | Top-5 overlap |
+| --- | ---: | ---: | ---: | --- | --- |
+| Qwen prefix 10 vs PHOTON | 10 | 0.629 | 12.47 | disagree (198 vs 13) | 0/5 |
+| Qwen prefix 10 vs no-hierarchy bigram | n/a | 0.808 | n/a | disagree | n/a |
+
+The per-prefix diagonal (`PHOTON row t` against `Qwen prefix t`) ranges from
+about -0.69 to +0.68 with no consistent match.
 
 Other checks:
 
 - Token embeddings are bit-exact against Qwen's `token_embd.weight`.
-- Mapped RMSNorm/FFN tensors are bit-exact; the initial layer assignment was
-  wrong and is now fixed.
+- Mapped RMSNorm/FFN tensors are bit-exact. The layer-order change is a
+  heuristic; the earlier cosine that seemed to validate it was misaligned.
 - GQA head repetition and partial RoPE pass independent reference tests.
 - `Xhat^0` rows have cosine near 0.02-0.14 with token embeddings and norms
   5-14, so the hierarchy output is not in the embedding space that PHOTON's
@@ -69,11 +74,14 @@ The warm start preserves exact pieces but does not preserve the model. The
 main mismatches are architectural: PHOTON's local decoder reconstructs
 embedding-space states from a converter prefix, while a Qwen block emits a
 residual hidden state that expects Qwen's final norm and output head. The
-converter/prefix is also untrained. Cosine 0.28 is consistent with a weak
-initialization, not with a conversion.
+converter/prefix is also untrained. The correctly aligned next-token cosine
+(0.63) is below the no-hierarchy bigram baseline (0.81), with no top-5 overlap.
+That is consistent with a weak initialization, not with a conversion.
 
 ### Follow-ups
 
+- Fix or rename the public logits API first: our rows are the unshifted
+  reconstruction convention, not the HF causal-LM contract.
 - Represent Qwen's per-head QK RMSNorm, sigmoid attention gate and rope section
   layout exactly.
 - Exploit head and FFN-neuron permutation symmetries before copying weights.
@@ -91,13 +99,19 @@ README-level review on 2026-12-07. All three ship the standard MIT text with no
 additional restrictions, but they are independent projects with their own
 provenance; read them for ideas, do not paste their code in.
 
-- **nj-1015/OpenPHOTON** is the most relevant. It converts Qwen3-0.6B by
-  slicing 28 layers 7/7/7/7 across `enc1 -> enc2 -> dec2 -> dec1`, attaching
-  two chunkers and two converters, then distilling in stages: S1 per-block
-  hidden-state matching, S2 composed forward plus reconstruction loss, S3
-  logit/KL distillation. Its reported teacher-gap goes 33.3x (S1) -> 20.5x
-  (S2) -> ~7x (S3). That is evidence that weight mapping alone is insufficient,
-  and that even staged distillation leaves a large quality gap.
+- **nj-1015/OpenPHOTON** is the most relevant. It keeps Qwen3-0.6B's 28
+  layers verbatim, split 7/7/7/7 across `enc1 -> enc2 -> dec2 -> dec1`, keeps
+  the embedding, final norm and tied head, and attaches mean-initialized
+  chunkers plus replicate-initialized converters. S0 is a bypass golden test
+  (`C=R=1`) that should reduce to stock Qwen. S1 matches pooled teacher
+  hidden states for each decoupled group with relative MSE. S2 runs the
+  composed student and adds two reconstruction cosines. S3 switches to
+  logit/KL distillation. The reported teacher-gap is 33.3x (S1) -> 20.5x
+  (S2) -> ~7x (S3), so weight mapping alone is insufficient and even staged
+  distillation leaves a large quality gap. Caveat: its local decoder packs
+  `[prefix; children]` and takes the last C outputs, so child j sees its own
+  teacher input; `verify-photon`'s shifted input is closer to the paper's
+  autoregressive definition.
 - **arumada-5u/verify-photon** is the best paper-alignment checklist. It is an
   HF Transformers-compatible implementation that documents where the paper is
   ambiguous: `R_l = 2` is inferred from the appendix parameter counts, the

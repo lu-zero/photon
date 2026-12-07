@@ -334,6 +334,15 @@ Open questions from the paper:
   `D_{l-1}`; we use an explicit linear output projection.
 - Meta-context initialization and exact sampling details are not specified; we
   define them explicitly in `generate`.
+- "HierGen" is used in two non-equivalent senses: encoder-consistent
+  re-encoding and the Appendix B.2 fixed-top-state schedule. We implement the
+  former; the latter is documented as missing.
+- Public causal-LM logits are conventionally shifted (`logits[:, t]` predicts
+  `t+1`), while our rows are the internal reconstruction convention
+  (`row t` predicts token `t`). The public API does not shift yet.
+
+See [paper-fidelity.md](paper-fidelity.md) for the full comparison with the
+independent verification implementation.
 
 ## 10. References
 
