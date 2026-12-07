@@ -93,6 +93,10 @@ faithful conversion; do not describe it as quality-preserving.
   assume a GPU exists.
 - JSON is the canonical bundle interchange. `PHOTONB1` is our compact binary
   container, not a format defined by the paper.
+- `PhotonConfig::paper_600m()` is the paper-shape reference preset. It is not a
+  quality claim.
+- `GenerationMode::Hierarchical` and `HierarchicalAppend` are the paper's two
+  HierGen senses; `Recursive` is RecGen.
 - The Qwen warm start is a parked experiment (`docs/experiments.md`), not a
   conversion path. It is not a replacement for training or distillation.
 - `crates/model-loader` is vendored from burn-vllm under MIT. Do not add its

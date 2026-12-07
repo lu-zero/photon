@@ -27,8 +27,11 @@ pub struct PhotonOutput {
 pub struct Photon {
     pub config: PhotonConfig,
     pub device: Device,
-    /// Token embedding `[vocab, D_0]`.
+    /// Encoder token embedding `[vocab, D_0]`.
     pub embed: Tensor<2>,
+    /// Decoder token embedding `[vocab, D_0^dec]` when the decoder width
+    /// differs from the encoder's; otherwise the decoder reuses `embed`.
+    pub decoder_embed: Option<Tensor<2>>,
     /// Encoder levels, level 1 first.
     pub encoder: Vec<EncoderLevel>,
     /// Decoder levels, level 1 first.
@@ -54,6 +57,14 @@ impl Photon {
             Distribution::Normal(0.0, 0.02),
             device,
         );
+        let decoder_d_model = config.decoder_d_model();
+        let decoder_embed = (decoder_d_model != config.d_model).then(|| {
+            Tensor::<2>::random(
+                [config.vocab, decoder_d_model],
+                Distribution::Normal(0.0, 0.02),
+                device,
+            )
+        });
         let encoder = (1..=levels)
             .map(|l| {
                 let max_units = config.max_seq_len / config.cumulative_chunk(l - 1);
@@ -69,17 +80,17 @@ impl Photon {
         let decoder = (1..=levels)
             .map(|l| {
                 let cfg = &config.levels[l - 1];
-                let max_seq = cfg.converter_rank + cfg.chunk_len;
+                let max_seq = cfg.converter_rank + cfg.chunk_len - 1;
                 DecoderLevel::new(
                     cfg,
-                    config.input_hidden(l),
+                    config.decoder_input_hidden(l),
                     max_seq,
                     config.norm_eps,
                     device,
                 )
             })
             .collect();
-        let lm_head = Linear::new(config.d_model, config.vocab, device);
+        let lm_head = Linear::new(decoder_d_model, config.vocab, device);
         let start_latents = config
             .levels
             .iter()
@@ -91,6 +102,7 @@ impl Photon {
             config,
             device: device.clone(),
             embed,
+            decoder_embed,
             encoder,
             decoder,
             lm_head,
@@ -101,6 +113,14 @@ impl Photon {
     /// Chunk lengths, bottom first.
     pub fn chunk_lens(&self) -> Vec<usize> {
         self.config.levels.iter().map(|l| l.chunk_len).collect()
+    }
+
+    /// Decoder-side token states `[T, D_0^dec]`.
+    pub fn decoder_token_states(&self, tokens: Tensor<1, Int>) -> Tensor<2> {
+        match &self.decoder_embed {
+            Some(embed) => embed.clone().select(0, tokens),
+            None => self.embed.clone().select(0, tokens),
+        }
     }
 
     /// Run the full encoder/decoder hierarchy on `[T]` token ids.
@@ -123,7 +143,8 @@ impl Photon {
         let hierarchy = Hierarchy::new(seq_len, &self.chunk_lens())
             .unwrap_or_else(|err| panic!("cannot build hierarchy for {seq_len} tokens: {err}"));
 
-        let x0 = self.embed.clone().select(0, tokens);
+        let x0 = self.embed.clone().select(0, tokens.clone());
+        let decoder_x0 = self.decoder_token_states(tokens);
         let mut encoder_states = vec![x0];
         for (i, level) in self.encoder.iter().enumerate() {
             let x = level.forward(encoder_states[i].clone());
@@ -141,7 +162,11 @@ impl Photon {
                 x_hat.clone()
             };
             let prev = shift_right(source, &self.start_latents[l - 1], units);
-            let target = encoder_states[l - 1].clone();
+            let target = if l == 1 {
+                decoder_x0.clone()
+            } else {
+                encoder_states[l - 1].clone()
+            };
             x_hat = self.decoder[l - 1].forward_teacher(prev, target);
             reconstructions[l - 1] = Some(x_hat.clone());
         }
@@ -228,6 +253,24 @@ mod tests {
         assert_eq!(out.reconstructions[0].dims(), [8, 8]);
         assert_eq!(out.reconstructions[1].dims(), [4, 16]);
         assert_eq!(out.hierarchy.units(2), 2);
+    }
+
+    #[test]
+    fn decoder_can_have_its_own_token_width() {
+        let device = device();
+        let mut config = PhotonConfig::tiny();
+        config.decoder_d_model = Some(12);
+        config.validate().unwrap();
+        let model = Photon::new(config, &device);
+        assert!(model.decoder_embed.is_some());
+        assert_eq!(model.lm_head.weight.dims(), [12, 64]);
+        let out = model.forward(tokens(8, 64, &device));
+        assert_eq!(out.reconstructions[0].dims(), [8, 12]);
+        assert_eq!(out.reconstruction_logits.dims(), [8, 64]);
+
+        let bundle = model.to_bundle();
+        let back = Photon::from_bundle(&bundle, &device).unwrap();
+        assert_eq!(back.to_bundle(), bundle);
     }
 
     #[test]

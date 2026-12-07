@@ -6,7 +6,7 @@ use crate::{
     attention::KvCache,
     block::{TransformerBlock, run_blocks, run_blocks_cached},
     config::{ChunkerKind, LevelConfig},
-    layers::{Linear, RotaryEmbedding},
+    layers::{Linear, RmsNorm, RotaryEmbedding},
 };
 
 /// Maps a chunk of `C_l` fine states to one coarse summary.
@@ -15,8 +15,8 @@ use crate::{
 pub enum Chunker {
     /// Concatenate and keep the wide vector.
     Concat,
-    /// Concatenate and project.
-    Linear(Linear),
+    /// Normalize the concatenation, then project.
+    Linear { linear: Linear, norm: RmsNorm },
 }
 
 impl Chunker {
@@ -31,7 +31,7 @@ impl Chunker {
                 assert_eq!(chunk_len * in_dim, out_dim, "concat chunker width mismatch");
                 x
             }
-            Chunker::Linear(linear) => linear.forward(x),
+            Chunker::Linear { linear, norm } => linear.forward(norm.forward(x)),
         }
     }
 }
@@ -72,9 +72,10 @@ impl EncoderLevel {
     ) -> Self {
         let chunker = match cfg.chunker {
             ChunkerKind::Concat => Chunker::Concat,
-            ChunkerKind::Linear => {
-                Chunker::Linear(Linear::new(cfg.chunk_len * prev_hidden, cfg.hidden, device))
-            }
+            ChunkerKind::Linear => Chunker::Linear {
+                linear: Linear::new(cfg.chunk_len * prev_hidden, cfg.hidden, device),
+                norm: RmsNorm::new(cfg.chunk_len * prev_hidden, norm_eps, device),
+            },
         };
         let head_dim = cfg.head_dim_for(cfg.hidden);
         let blocks = (0..cfg.encoder_layers)

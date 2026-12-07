@@ -69,8 +69,12 @@ pub struct LevelConfig {
     pub encoder_layers: usize,
     /// Transformer blocks in the local decoder `G^(l)`.
     pub decoder_layers: usize,
-    /// SwiGLU feed-forward expansion factor.
+    /// SwiGLU feed-forward expansion factor, used when `ffn_width` is absent.
     pub ffn_mult: usize,
+    /// Explicit SwiGLU hidden width (the paper uses explicit widths rather
+    /// than a ratio rule).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ffn_width: Option<usize>,
     /// Chunker instantiation.
     pub chunker: ChunkerKind,
     /// RoPE base.
@@ -99,6 +103,7 @@ impl LevelConfig {
             encoder_layers: 1,
             decoder_layers: 1,
             ffn_mult: 4,
+            ffn_width: None,
             chunker,
             rope_theta: DEFAULT_ROPE_THETA,
         }
@@ -124,9 +129,15 @@ impl LevelConfig {
         self.rope_dim.unwrap_or(head_dim)
     }
 
-    /// Hidden width of the SwiGLU feed-forward.
+    /// Hidden width of the encoder-side SwiGLU feed-forward.
     pub fn ffn_hidden(&self) -> usize {
-        self.ffn_mult * self.hidden
+        self.ffn_width.unwrap_or(self.ffn_mult * self.hidden)
+    }
+
+    /// Hidden width of a decoder-side SwiGLU feed-forward of residual
+    /// `out_dim`.
+    pub fn decoder_ffn_hidden(&self, out_dim: usize) -> usize {
+        self.ffn_width.unwrap_or(self.ffn_mult * out_dim)
     }
 }
 
@@ -135,8 +146,12 @@ impl LevelConfig {
 pub struct PhotonConfig {
     /// Vocabulary size.
     pub vocab: usize,
-    /// `D_0`: token embedding width.
+    /// `D_0`: encoder-side token embedding width.
     pub d_model: usize,
+    /// Decoder-side token width when it differs from the encoder's (the
+    /// paper's separate "Embedder"); defaults to `d_model`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decoder_d_model: Option<usize>,
     /// Longest supported token sequence.
     pub max_seq_len: usize,
     /// Levels, bottom (level 1) first.
@@ -148,16 +163,37 @@ pub struct PhotonConfig {
 }
 
 impl PhotonConfig {
-    /// Build a config with `recursive_weight = 0.3` and the default epsilon.
+    /// Build a config with `recursive_weight = 0.0` (the paper's main
+    /// setting) and the default epsilon.
     pub fn new(vocab: usize, d_model: usize, max_seq_len: usize, levels: Vec<LevelConfig>) -> Self {
         Self {
             vocab,
             d_model,
+            decoder_d_model: None,
             max_seq_len,
             levels,
-            recursive_weight: 0.3,
+            recursive_weight: 0.0,
             norm_eps: DEFAULT_NORM_EPS,
         }
+    }
+
+    /// Shape of the paper's 600M preset (ACL Table 16): encoder token width
+    /// 416, decoder token width 1664, level width 1664, FFN 4096, four
+    /// layers per encoder/decoder, `C = [4, 4]` and `R = [2, 2]`.
+    pub fn paper_600m() -> Self {
+        let mut level1 = LevelConfig::new(4, 1664, 32, 2, ChunkerKind::Concat);
+        level1.encoder_layers = 4;
+        level1.decoder_layers = 4;
+        level1.ffn_width = Some(4096);
+
+        let mut level2 = LevelConfig::new(4, 1664, 32, 2, ChunkerKind::Linear);
+        level2.encoder_layers = 4;
+        level2.decoder_layers = 4;
+        level2.ffn_width = Some(4096);
+
+        let mut config = Self::new(32_000, 416, 2048, vec![level1, level2]);
+        config.decoder_d_model = Some(1664);
+        config
     }
 
     /// Number of hierarchy levels, `L`.
@@ -174,6 +210,21 @@ impl PhotonConfig {
         }
     }
 
+    /// Decoder-side token width.
+    pub fn decoder_d_model(&self) -> usize {
+        self.decoder_d_model.unwrap_or(self.d_model)
+    }
+
+    /// Width entering decoder level `l`: the decoder token width at level 1,
+    /// then the shared latent widths above it.
+    pub fn decoder_input_hidden(&self, level: usize) -> usize {
+        if level <= 1 {
+            self.decoder_d_model()
+        } else {
+            self.input_hidden(level)
+        }
+    }
+
     /// Cumulative compression `Ĉ_l` (1-based level).
     pub fn cumulative_chunk(&self, level: usize) -> usize {
         self.levels[..level].iter().map(|l| l.chunk_len).product()
@@ -186,6 +237,9 @@ impl PhotonConfig {
         }
         if self.d_model == 0 {
             return Err(ConfigError::new("d_model must be non-zero"));
+        }
+        if self.decoder_d_model() == 0 {
+            return Err(ConfigError::new("decoder_d_model must be non-zero"));
         }
         if self.levels.is_empty() {
             return Err(ConfigError::new("at least one level is required"));
@@ -203,6 +257,7 @@ impl PhotonConfig {
         for (i, level) in self.levels.iter().enumerate() {
             let l = i + 1;
             let prev = self.input_hidden(l);
+            let dec_prev = self.decoder_input_hidden(l);
             if level.chunk_len == 0 {
                 return Err(ConfigError::new(format!(
                     "level {l}: chunk_len must be non-zero"
@@ -214,10 +269,12 @@ impl PhotonConfig {
                 )));
             }
             if level.qk_head_dim.is_none()
-                && (!level.hidden.is_multiple_of(level.heads) || !prev.is_multiple_of(level.heads))
+                && (!level.hidden.is_multiple_of(level.heads)
+                    || !prev.is_multiple_of(level.heads)
+                    || !dec_prev.is_multiple_of(level.heads))
             {
                 return Err(ConfigError::new(format!(
-                    "level {l}: hidden ({}) and input width ({prev}) must be divisible by heads ({}) when head_dim is not set",
+                    "level {l}: hidden ({}) and input widths ({prev}, {dec_prev}) must be divisible by heads ({}) when head_dim is not set",
                     level.hidden, level.heads
                 )));
             }
@@ -229,7 +286,7 @@ impl PhotonConfig {
                 )));
             }
             let enc_head = level.head_dim_for(level.hidden);
-            let dec_head = level.head_dim_for(prev);
+            let dec_head = level.head_dim_for(dec_prev);
             if enc_head == 0 || dec_head == 0 || enc_head % 2 != 0 || dec_head % 2 != 0 {
                 return Err(ConfigError::new(format!(
                     "level {l}: head widths ({enc_head}, {dec_head}) must be non-zero and even for RoPE"
@@ -247,9 +304,9 @@ impl PhotonConfig {
                     "level {l}: encoder_layers and decoder_layers must be non-zero"
                 )));
             }
-            if level.ffn_mult == 0 {
+            if level.ffn_width == Some(0) || (level.ffn_width.is_none() && level.ffn_mult == 0) {
                 return Err(ConfigError::new(format!(
-                    "level {l}: ffn_mult must be non-zero"
+                    "level {l}: FFN width must be non-zero"
                 )));
             }
             if !(level.rope_theta.is_finite() && level.rope_theta > 0.0) {
@@ -321,6 +378,23 @@ mod tests {
         let mut config = PhotonConfig::tiny();
         config.levels[0].heads = 3;
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn paper_preset_is_valid() {
+        let config = PhotonConfig::paper_600m();
+        config.validate().unwrap();
+        assert_eq!(config.decoder_d_model(), 1664);
+        assert_eq!(config.levels[0].ffn_hidden(), 4096);
+        assert_eq!(config.levels[1].ffn_hidden(), 4096);
+    }
+
+    #[test]
+    fn explicit_ffn_width_wins() {
+        let mut config = PhotonConfig::tiny();
+        config.levels[0].ffn_width = Some(10);
+        assert_eq!(config.levels[0].ffn_hidden(), 10);
+        config.validate().unwrap();
     }
 
     #[test]

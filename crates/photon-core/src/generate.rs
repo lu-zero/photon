@@ -1,18 +1,18 @@
 //! Generation schedules for PHOTON.
 //!
-//! Two schedules are described in the paper:
+//! The schedules described in the paper:
 //!
 //! - [`GenerationMode::Hierarchical`] (HierGen): after each meta-context is
-//!   sampled, the new tokens are re-encoded bottom-up to refresh every
-//!   encoder-side state.
+//!   sampled, the new tokens are re-encoded bottom-up and the top-level cache
+//!   is reset from the full stream.
+//! - [`GenerationMode::HierarchicalAppend`]: the Appendix B.2 variant that
+//!   appends only the new top-level summary after re-encoding.
 //! - [`GenerationMode::Recursive`] (RecGen): only the top-level encoder cache
 //!   is kept; the next top-level input is summarized from the decoder-side
 //!   bottleneck reconstruction with the top-level chunker.
 //!
-//! [`run_schedule`] is the driver shared by both; [`Photon`] implements it
-//! through [`ScheduleModel`]. The reference implementation recomputes the
-//! top-level context encoder each step instead of streaming a KV cache;
-//! correctness first, the cached version is milestone M3.
+//! [`run_schedule`] is the driver shared by all of them; [`Photon`] implements
+//! it through [`ScheduleModel`].
 
 use burn_tensor::{Int, Tensor};
 
@@ -21,8 +21,12 @@ use crate::model::Photon;
 /// Which decoding schedule to use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GenerationMode {
-    /// Bottom-up re-encoding after every meta-context.
+    /// Bottom-up re-encoding after every meta-context, then a full top-level
+    /// cache reset from the re-encoded stream.
     Hierarchical,
+    /// The paper's Appendix B.2 variant: decode with one fixed top state,
+    /// re-encode, then append only the new top-level summary to the cache.
+    HierarchicalAppend,
     /// Top-level-only state, updated from the decoder bottleneck.
     Recursive,
 }
@@ -42,6 +46,14 @@ impl GenerateConfig {
         Self {
             max_new_tokens,
             mode: GenerationMode::Hierarchical,
+        }
+    }
+
+    /// Greedy Appendix B.2 hierarchical generation of `max_new_tokens`.
+    pub fn hierarchical_append(max_new_tokens: usize) -> Self {
+        Self {
+            max_new_tokens,
+            mode: GenerationMode::HierarchicalAppend,
         }
     }
 
@@ -104,6 +116,13 @@ pub fn run_schedule<M: ScheduleModel>(
             GenerationMode::Hierarchical => {
                 top_inputs = model.reencode_top_inputs(&tokens);
                 top_state = model.top_reset(top_inputs.clone());
+            }
+            GenerationMode::HierarchicalAppend => {
+                let all = model.reencode_top_inputs(&tokens);
+                let rows = all.dims()[0];
+                let last = all.narrow(0, rows - 1, 1);
+                top_inputs = Tensor::cat(vec![top_inputs, last.clone()], 0);
+                top_state = model.top_advance(last);
             }
             GenerationMode::Recursive => {
                 let summary = model.summarize_bottleneck(ctx.bottleneck);
@@ -321,10 +340,14 @@ mod tests {
     }
 
     #[test]
-    fn both_schedules_extend_the_prompt() {
+    fn all_schedules_extend_the_prompt() {
         let device = crate::test_device();
         let model = Photon::new(PhotonConfig::tiny(), &device);
-        for mode in [GenerationMode::Hierarchical, GenerationMode::Recursive] {
+        for mode in [
+            GenerationMode::Hierarchical,
+            GenerationMode::HierarchicalAppend,
+            GenerationMode::Recursive,
+        ] {
             let out = run(&model, mode, 4);
             assert_eq!(out.len(), 8, "{mode:?}: {out:?}");
         }
@@ -334,7 +357,11 @@ mod tests {
     fn generation_is_deterministic_and_prefix_stable() {
         let device = crate::test_device();
         let model = Photon::new(PhotonConfig::tiny(), &device);
-        for mode in [GenerationMode::Hierarchical, GenerationMode::Recursive] {
+        for mode in [
+            GenerationMode::Hierarchical,
+            GenerationMode::HierarchicalAppend,
+            GenerationMode::Recursive,
+        ] {
             let short = run(&model, mode, 4);
             let long = run(&model, mode, 8);
             assert_eq!(short, run(&model, mode, 4), "{mode:?} is not deterministic");

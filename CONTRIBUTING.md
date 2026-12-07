@@ -33,6 +33,10 @@ forward pass; `loss` has token cross-entropy and the recursive cosine term;
 `generate` drives HierGen and RecGen; `bundle` is the named weight interchange
 format.
 
+`PhotonConfig::paper_600m()` is the paper-shape fidelity preset, and
+`GenerationMode` exposes both HierGen senses (`Hierarchical` and
+`HierarchicalAppend`) plus `Recursive`.
+
 `photon-convert` reads GGUF metadata and tensors through `model-loader`, builds
 a `PhotonConfig`, and writes a `PhotonBundle`. PHOTON GGUFs convert completely.
 LLaMA-family and Qwen3.5 GGUFs import the embedding and output head. Qwen3.5

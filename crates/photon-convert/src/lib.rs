@@ -27,8 +27,10 @@ pub mod schema {
     pub const ARCH: &str = "photon";
     /// Vocabulary size.
     pub const VOCAB: &str = "photon.vocab_size";
-    /// Token embedding width `D_0`.
+    /// Encoder token embedding width `D_0`.
     pub const D_MODEL: &str = "photon.d_model";
+    /// Optional decoder-side token width.
+    pub const DECODER_D_MODEL: &str = "photon.decoder_d_model";
     /// Maximum token context.
     pub const MAX_SEQ_LEN: &str = "photon.max_seq_len";
     /// Recursive loss weight `beta`.
@@ -57,6 +59,7 @@ pub mod schema {
         "encoder_layers",
         "decoder_layers",
         "ffn_mult",
+        "ffn_width",
         "chunker",
         "rope_theta",
     ];
@@ -190,6 +193,7 @@ pub fn config_from_gguf(gguf: &Gguf) -> anyhow::Result<PhotonConfig> {
         level.encoder_layers = gguf.meta_usize(&field("encoder_layers"))?;
         level.decoder_layers = gguf.meta_usize(&field("decoder_layers"))?;
         level.ffn_mult = gguf.meta_usize(&field("ffn_mult"))?;
+        level.ffn_width = gguf.meta_usize(&field("ffn_width")).ok();
         level.rope_theta = gguf.meta_f64(&field("rope_theta"))? as f32;
         level.kv_heads = gguf.meta_usize(&field("kv_heads")).ok();
         level.qk_head_dim = gguf.meta_usize(&field("head_dim")).ok();
@@ -208,6 +212,7 @@ pub fn config_from_gguf(gguf: &Gguf) -> anyhow::Result<PhotonConfig> {
     let config = PhotonConfig {
         vocab: gguf.meta_usize(schema::VOCAB)?,
         d_model: gguf.meta_usize(schema::D_MODEL)?,
+        decoder_d_model: gguf.meta_usize(schema::DECODER_D_MODEL).ok(),
         max_seq_len: gguf.meta_usize(schema::MAX_SEQ_LEN)?,
         levels,
         recursive_weight: gguf.meta_f64(schema::RECURSIVE_WEIGHT)?,
@@ -657,6 +662,13 @@ fn qwen35_warm_conversion(
                 average_chunker_entry(cfg.chunk_len, prev, cfg.hidden),
             );
             tensors.insert(names::enc_chunker_bias(l), zeros_entry(vec![cfg.hidden]));
+            tensors.insert(
+                names::enc_chunker_norm(l),
+                TensorEntry {
+                    shape: vec![cfg.chunk_len * prev],
+                    data: vec![1.0; cfg.chunk_len * prev],
+                },
+            );
         }
 
         for b in 0..cfg.encoder_layers {
@@ -1076,9 +1088,10 @@ pub fn bundle_summary(bundle: &PhotonBundle) -> String {
     let mut out = String::new();
     out.push_str("PHOTON bundle\n");
     out.push_str(&format!(
-        "vocab={} d_model={} max_seq_len={} levels={} beta={} eps={}\n",
+        "vocab={} d_model={} decoder_d_model={} max_seq_len={} levels={} beta={} eps={}\n",
         bundle.config.vocab,
         bundle.config.d_model,
+        bundle.config.decoder_d_model(),
         bundle.config.max_seq_len,
         bundle.config.levels(),
         bundle.config.recursive_weight,
@@ -1227,6 +1240,9 @@ mod tests {
         b.meta_str(schema::ARCHITECTURE, schema::ARCH);
         b.meta_u32(schema::VOCAB, config.vocab as u32);
         b.meta_u32(schema::D_MODEL, config.d_model as u32);
+        if let Some(decoder_d_model) = config.decoder_d_model {
+            b.meta_u32(schema::DECODER_D_MODEL, decoder_d_model as u32);
+        }
         b.meta_u32(schema::MAX_SEQ_LEN, config.max_seq_len as u32);
         b.meta_f64(schema::RECURSIVE_WEIGHT, config.recursive_weight);
         b.meta_f64(schema::NORM_EPS, config.norm_eps);
@@ -1252,6 +1268,9 @@ mod tests {
             b.meta_u32(&field("encoder_layers"), level.encoder_layers as u32);
             b.meta_u32(&field("decoder_layers"), level.decoder_layers as u32);
             b.meta_u32(&field("ffn_mult"), level.ffn_mult as u32);
+            if let Some(ffn_width) = level.ffn_width {
+                b.meta_u32(&field("ffn_width"), ffn_width as u32);
+            }
             b.meta_str(
                 &field("chunker"),
                 match level.chunker {

@@ -79,7 +79,7 @@ impl LocalContextDecoder {
                     cfg.heads,
                     cfg.kv_heads(),
                     head_dim,
-                    cfg.ffn_mult * out_dim,
+                    cfg.decoder_ffn_hidden(out_dim),
                     norm_eps,
                     device,
                 );
@@ -125,7 +125,8 @@ impl LocalContextDecoder {
         for g in 0..units {
             let prefix_g = prefix.clone().narrow(0, g, 1).squeeze_dim::<2>(0);
             let target_g = targets.clone().narrow(0, g, 1).squeeze_dim::<2>(0);
-            let seq = Tensor::cat(vec![prefix_g, target_g], 0);
+            let target_in = target_g.narrow(0, 0, self.chunk_len - 1);
+            let seq = Tensor::cat(vec![prefix_g, target_in], 0);
             let y = run_blocks(&self.blocks, seq, &self.rope, 0);
             // Position R-1 predicts x_0, ..., position R+C-2 predicts x_{C-1}.
             let pred = y.narrow(0, self.rank - 1, self.chunk_len);

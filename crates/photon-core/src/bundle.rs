@@ -19,8 +19,10 @@ use crate::{
 
 /// Canonical tensor names.
 pub mod names {
-    /// `[vocab, D_0]` token embedding.
+    /// `[vocab, D_0]` encoder token embedding.
     pub const TOKEN_EMBED: &str = "token_embd.weight";
+    /// `[vocab, D_0^dec]` decoder token embedding when the widths differ.
+    pub const DECODER_TOKEN_EMBED: &str = "decoder_token_embd.weight";
     /// `[D_0, vocab]` output projection.
     pub const LM_HEAD_WEIGHT: &str = "lm_head.weight";
     /// `[vocab]` output bias.
@@ -39,6 +41,11 @@ pub mod names {
     /// Encoder chunker bias (linear chunker only).
     pub fn enc_chunker_bias(level: usize) -> String {
         format!("level.{level}.enc.chunker.bias")
+    }
+
+    /// Encoder chunker RMSNorm scale (linear chunker only).
+    pub fn enc_chunker_norm(level: usize) -> String {
+        format!("level.{level}.enc.chunker.norm.gamma")
     }
 
     /// Converter projection.
@@ -317,6 +324,13 @@ impl Photon {
     pub fn to_bundle(&self) -> PhotonBundle {
         let mut tensors = BTreeMap::new();
         put(&mut tensors, names::TOKEN_EMBED.to_string(), &self.embed);
+        if let Some(decoder_embed) = &self.decoder_embed {
+            put(
+                &mut tensors,
+                names::DECODER_TOKEN_EMBED.to_string(),
+                decoder_embed,
+            );
+        }
         put(
             &mut tensors,
             names::LM_HEAD_WEIGHT.to_string(),
@@ -332,9 +346,10 @@ impl Photon {
             put(&mut tensors, names::start(l), &self.start_latents[l - 1]);
 
             let enc = &self.encoder[l - 1];
-            if let Chunker::Linear(linear) = &enc.chunker {
+            if let Chunker::Linear { linear, norm } = &enc.chunker {
                 put(&mut tensors, names::enc_chunker_weight(l), &linear.weight);
                 put(&mut tensors, names::enc_chunker_bias(l), &linear.bias);
+                put(&mut tensors, names::enc_chunker_norm(l), &norm.gamma);
             }
             for (b, block) in enc.blocks.iter().enumerate() {
                 put_block(&mut tensors, &names::block(l, "enc", b), block);
@@ -398,7 +413,18 @@ impl Photon {
         } else if strict {
             return Err(BundleError::Missing(names::TOKEN_EMBED.into()));
         }
-        let head_w = [bundle.config.d_model, bundle.config.vocab];
+        let decoder_d_model = bundle.config.decoder_d_model();
+        if let Some(v) = get_optional(
+            map,
+            names::DECODER_TOKEN_EMBED,
+            [bundle.config.vocab, decoder_d_model],
+            device,
+        )? {
+            model.decoder_embed = Some(v);
+        } else if strict && decoder_d_model != bundle.config.d_model {
+            return Err(BundleError::Missing(names::DECODER_TOKEN_EMBED.into()));
+        }
+        let head_w = [decoder_d_model, bundle.config.vocab];
         if let Some(v) = get_optional(map, names::LM_HEAD_WEIGHT, head_w, device)? {
             model.lm_head.weight = v;
         } else if strict {
@@ -412,6 +438,7 @@ impl Photon {
 
         for l in 1..=levels {
             let prev = model.config.input_hidden(l);
+            let dec_prev = model.config.decoder_input_hidden(l);
             let cfg = model.config.levels[l - 1].clone();
 
             if let Some(v) = get_optional(map, &names::start(l), [cfg.hidden], device)? {
@@ -421,7 +448,7 @@ impl Photon {
             }
 
             match &mut model.encoder[l - 1].chunker {
-                Chunker::Linear(linear) => {
+                Chunker::Linear { linear, norm } => {
                     let w = [cfg.chunk_len * prev, cfg.hidden];
                     if let Some(v) = get_optional(map, &names::enc_chunker_weight(l), w, device)? {
                         linear.weight = v;
@@ -434,6 +461,16 @@ impl Photon {
                         linear.bias = v;
                     } else if strict {
                         return Err(BundleError::Missing(names::enc_chunker_bias(l)));
+                    }
+                    if let Some(v) = get_optional(
+                        map,
+                        &names::enc_chunker_norm(l),
+                        [cfg.chunk_len * prev],
+                        device,
+                    )? {
+                        norm.gamma = v;
+                    } else if strict {
+                        return Err(BundleError::Missing(names::enc_chunker_norm(l)));
                     }
                 }
                 Chunker::Concat => {}
@@ -462,8 +499,8 @@ impl Photon {
             }
 
             let rank = cfg.converter_rank;
-            let conv_w = [cfg.hidden, rank * prev];
-            let conv_b = [rank * prev];
+            let conv_w = [cfg.hidden, rank * dec_prev];
+            let conv_b = [rank * dec_prev];
             if let Some(v) = get_optional(map, &names::dec_converter_weight(l), conv_w, device)? {
                 model.decoder[l - 1].converter.linear.weight = v;
             } else if strict {
@@ -477,8 +514,8 @@ impl Photon {
 
             for b in 0..model.decoder[l - 1].local.blocks.len() {
                 let prefix = names::block(l, "dec", b);
-                let dim = prev;
-                let ffn = cfg.ffn_mult * prev;
+                let dim = dec_prev;
+                let ffn = cfg.decoder_ffn_hidden(dec_prev);
                 if strict || has_block(map, &prefix) {
                     let block = load_block(
                         map,
@@ -497,14 +534,17 @@ impl Photon {
                 }
             }
 
-            if let Some(v) =
-                get_optional(map, &names::dec_out_proj_weight(l), [prev, prev], device)?
-            {
+            if let Some(v) = get_optional(
+                map,
+                &names::dec_out_proj_weight(l),
+                [dec_prev, dec_prev],
+                device,
+            )? {
                 model.decoder[l - 1].local.out_proj.weight = v;
             } else if strict {
                 return Err(BundleError::Missing(names::dec_out_proj_weight(l)));
             }
-            if let Some(v) = get_optional(map, &names::dec_out_proj_bias(l), [prev], device)? {
+            if let Some(v) = get_optional(map, &names::dec_out_proj_bias(l), [dec_prev], device)? {
                 model.decoder[l - 1].local.out_proj.bias = v;
             } else if strict {
                 return Err(BundleError::Missing(names::dec_out_proj_bias(l)));

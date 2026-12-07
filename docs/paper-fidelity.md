@@ -11,15 +11,15 @@ Items marked "paper-silent" are not bugs.
 | Area | Paper / verification reading | Our draft | Action |
 | --- | --- | --- | --- |
 | Public logits | Internal `recon_state[t]` predicts token `t` from `<t`; the public HF contract shifts by one: `logits[:, t]` predicts `t+1`, with the final position computed as the first step of the next chunk | `Photon::forward` returns internal rows; `Photon::next_token_logits` implements the shifted contract | Done. Keep the two APIs clearly named |
-| Converter rank `R_l` | ACL Table 16 parameter counts uniquely imply `R_l = 2` | Configurable; tiny uses 2, the Qwen warm start uses 4 | Add a paper preset with `R_l = 2`; keep the override for experiments |
-| Token embedders | 600M paper preset has separate encoder/decoder embedders (416 vs 1664); latent levels share a width | One `D_0` embedding for both sides | Deliberate simplification. Decide whether to add a decoder-side embedder before claiming paper-scale fidelity |
-| Chunker | Level 1 is parameter-free concatenation; projected chunkers are RMSNorm over the concatenation plus a biased linear | Level 1 is concatenation; level 2 is a plain linear with no norm | Add an optional RMSNorm to the projected chunker |
+| Converter rank `R_l` | ACL Table 16 parameter counts uniquely imply `R_l = 2` | Configurable; `paper_600m` uses 2, the Qwen warm start used 4 | Done for the paper preset; the override stays for experiments |
+| Token embedders | 600M paper preset has separate encoder/decoder embedders (416 vs 1664); latent levels share a width | Optional `decoder_d_model`; a decoder-side embedder is created only when the widths differ | Done. The level-1 recursive target is the decoder token state |
+| Chunker | Level 1 is parameter-free concatenation; projected chunkers are RMSNorm over the concatenation plus a biased linear | Level 1 is concatenation; level 2 is RMSNorm plus linear | Done |
 | QK norm / gate | Per-head RMSNorm on q/k before RoPE; sigmoid gate on the attention context before the output projection | Optional `qk_norm` and `attn_gate`; Qwen tensors map into them | Done. Measured 0.620 vs 0.629 baseline, so they are not the bottleneck |
-| Local decoder input | `[prefix; shifted teacher states (C-1)]`; attention span `R + C - 1` | `[prefix; targets (C)]`, reading positions `R-1 .. R+C-2`; the extra final target is never attended by the read positions | Semantically equivalent in teacher forcing. Trim to `C-1` inputs for clarity and cache size |
-| Attention span | `R_l + C_l - 1` | Design notes sometimes say `R_l + C_l` | Correct the notes; the implementation's effective span is already `R+C-1` |
-| HierGen | The paper uses "HierGen" in two non-equivalent senses: encoder-consistent re-encoding, and Definition B.2 (fix one top state, decode a meta-context, then re-encode) | We implement the encoder-consistent schedule | Document both; add the Definition B.2 mode if we need it for comparisons |
-| Recursive weight | Main paper runs use `alpha = 0.0`; the ablation finds about 0.3 best | `PhotonConfig::new` defaults to 0.3 | Use 0.0 for paper presets; keep 0.3 for the ablation |
-| FFN width | Explicit width (4096/4608/5120), not a ratio rule | `ffn_mult * hidden` | Add an optional explicit FFN width |
+| Local decoder input | `[prefix; shifted teacher states (C-1)]`; attention span `R + C - 1` | Same: `[prefix; shifted teacher states (C-1)]` | Done |
+| Attention span | `R_l + C_l - 1` | `R_l + C_l - 1` | Done; design notes corrected |
+| HierGen | The paper uses "HierGen" in two non-equivalent senses: encoder-consistent re-encoding, and Definition B.2 (fix one top state, decode a meta-context, then re-encode) | `Hierarchical` and `HierarchicalAppend` implement both | Done |
+| Recursive weight | Main paper runs use `alpha = 0.0`; the ablation finds about 0.3 best | `PhotonConfig::new` defaults to 0.0 | Done; 0.3 remains available for the ablation |
+| FFN width | Explicit width (4096/4608/5120), not a ratio rule | `ffn_width` overrides `ffn_mult * hidden` | Done |
 | Normalization placement | Paper-silent; verify-photon keeps it configurable | Pre-norm blocks, no norm in the chunker | Paper-silent. Record the choice; do not present it as paper-defined |
 | Converter parent | The converter is conditioned on the previous parent latent, chained through decoder-side reconstructions | Same | No action |
 | Recursive loss | Per-level cosine distance, summed over levels | Same | No action |
@@ -69,8 +69,7 @@ cited. The layer-order change is a heuristic, not a validated improvement.
 
 ## Next actions
 
-1. Add a paper-fidelity preset: `R_l = 2`, explicit FFN widths, `alpha = 0`.
-2. Add the projected chunker's RMSNorm.
-3. Decide on the separate decoder embedder and the Definition B.2 HierGen mode.
-4. Keep `forward` (reconstruction convention) and `next_token_logits` (public
+1. Keep `forward` (reconstruction convention) and `next_token_logits` (public
    contract) clearly separated in docs and tests.
+2. Re-run the paper preset end-to-end when there is a real PHOTON checkpoint
+   or a distillation run. Config validation alone is not a quality result.

@@ -68,7 +68,7 @@ At level `l = 1..L`:
 
    The paper supports concatenation followed by a linear projection (or a 1-D
    convolution). The 600M table uses plain concatenation at level 1
-   (`D_1 = C_1 * D_0`) and a linear projection at level 2.
+   (`D_1 = C_1 * D_0`) and an RMSNorm plus biased linear projection at level 2.
 
 2. **Context encoder** `F^(l)` contextualizes the summaries with a causal
    Transformer over the `M_l` chunk-level positions:
@@ -80,7 +80,10 @@ At level `l = 1..L`:
    This is where global context lives: attention cost is `O(M_l^2)` instead of
    `O(T^2)`.
 
-Level 0 is the token embedding `X^(0) ∈ R^{T × D_0}`.
+Level 0 is the token embedding `X^(0) ∈ R^{T × D_0}`. The decoder's token
+width `D_0^dec` can differ (`decoder_d_model`); a separate decoder-side
+Embedder then supplies the level-1 reconstruction targets, as in the paper's
+600M table.
 
 ### 3.2 Hierarchical decoder (top-down)
 
@@ -293,13 +296,15 @@ Warm-start and real-weight comparison experiments are documented separately in
 The PHOTON GGUF schema:
 
 - `general.architecture = "photon"`,
-- `photon.{vocab_size,d_model,max_seq_len,recursive_weight,norm_eps,level_count}`
-  and per level `photon.level.{l}.{chunk_len,hidden,heads,kv_heads,head_dim,
-  rope_dim,qk_norm,attn_gate,converter_rank,encoder_layers,decoder_layers,
-  ffn_mult,chunker,rope_theta}` (`kv_heads`, `head_dim` and `rope_dim` are
+- `photon.{vocab_size,d_model,decoder_d_model,max_seq_len,recursive_weight,
+  norm_eps,level_count}` and per level `photon.level.{l}.{chunk_len,hidden,
+  heads,kv_heads,head_dim,rope_dim,qk_norm,attn_gate,converter_rank,
+  encoder_layers,decoder_layers,ffn_mult,ffn_width,chunker,rope_theta}`
+  (`decoder_d_model`, `kv_heads`, `head_dim`, `rope_dim` and `ffn_width` are
   optional),
 - tensor names from `photon_core::bundle::names` (`token_embd.weight`,
-  `lm_head.*`, `level.{l}.enc.*`, `level.{l}.dec.*`).
+  `decoder_token_embd.weight` when needed, `lm_head.*`, `level.{l}.enc.*`,
+  `level.{l}.dec.*`).
 
 Not yet done: support for further GGUF architectures beyond `photon`, `llama`
 and `qwen35`.
@@ -312,9 +317,17 @@ Decisions made in this draft:
   CubeCL/Burn family as `burn-vllm`. Default runtime is the pure-Rust `flex`
   backend; CubeCL CPU/CUDA/WGPU are feature flags. Model code uses `Tensor<D>`
   and the runtime `Device`, no backend type parameter.
-- **Single token embedding.** `D_0` is the embedding width and every
-  reconstruction target at level `l` has dimension `D_{l-1}`. This keeps the
-  recursive loss well-defined at every level.
+- **Token widths.** The encoder token width is `D_0`. The decoder token width
+  `D_0^dec` defaults to it and can be set separately (`decoder_d_model`) for the
+  paper's 416/1664 configuration; a decoder-side Embedder is created only when
+  the widths differ. Above the token level the reconstruction targets are the
+  shared `D_{l-1}` states. At level 1 the recursive target is the decoder token
+  state, which is what makes the paper's asymmetric preset type-check.
+- **Explicit FFN width.** `LevelConfig::ffn_width` overrides the
+  `ffn_mult * hidden` ratio, matching the paper's 4096/4608/5120 widths.
+- **Paper preset.** `PhotonConfig::paper_600m()` reproduces the Table 16
+  hierarchy: 416/1664 token widths, width 1664, FFN 4096, 32 heads,
+  `C = [4, 4]`, `R = [2, 2]`, four layers per stage.
 - **Converter conditioning.** Chunk `g` uses the previous level-`l` latent
   (shifted stream with a learned start), as in the text.
 - **Contiguous chunks.** `I_g^(l)` are contiguous blocks; no padding inside a
@@ -329,9 +342,10 @@ Decisions made in this draft:
 Open questions from the paper:
 
 - Table 16 lists two token embedders (d=416 for the encoder, d=1664 for the
-  decoder) and converter parameter counts that imply `R_l = 2`; with a 416-dim
-  level-0 state the level-1 recursive loss would not type-check. Section 2 does
-  not explain this. We follow Section 2's aligned formulation.
+  decoder) and converter parameter counts that imply `R_l = 2`. Section 2 does
+  not explain how the level-1 recursive loss types-checks across those widths;
+  we compare it against the decoder token states, which is the only coherent
+  reading we have found.
 - Positional encoding is only implied ("LLaMA architecture"); we use RoPE in
   both the global encoder and the local decoder.
 - The paper does not say whether `G^(l)` has an output projection back to
@@ -339,8 +353,8 @@ Open questions from the paper:
 - Meta-context initialization and exact sampling details are not specified; we
   define them explicitly in `generate`.
 - "HierGen" is used in two non-equivalent senses: encoder-consistent
-  re-encoding and the Appendix B.2 fixed-top-state schedule. We implement the
-  former; the latter is documented as missing.
+  re-encoding and the Appendix B.2 fixed-top-state schedule. We expose them as
+  `GenerationMode::Hierarchical` and `HierarchicalAppend`.
 - Public causal-LM logits are conventionally shifted (`logits[:, t]` predicts
   `t+1`), while our rows are the internal reconstruction convention
   (`row t` predicts token `t`). The public API does not shift yet.
