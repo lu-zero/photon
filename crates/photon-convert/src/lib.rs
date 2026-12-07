@@ -416,7 +416,7 @@ fn dense_config(gguf: &Gguf, arch: &str, match_source_width: bool) -> anyhow::Re
     let (mut level1, mut level2) = if match_source_width {
         // Keep every hierarchical block at the source model's width so its
         // transformer weights can be reused.
-        let heads = if d_model % n_head == 0 && (d_model / n_head) % 2 == 0 {
+        let heads = if d_model.is_multiple_of(n_head) && (d_model / n_head).is_multiple_of(2) {
             n_head
         } else {
             1
@@ -426,12 +426,14 @@ fn dense_config(gguf: &Gguf, arch: &str, match_source_width: bool) -> anyhow::Re
             LevelConfig::new(c2, d_model, heads, c2, ChunkerKind::Linear),
         )
     } else {
-        let heads1 = if (c1 * d_model) % n_head == 0 && ((c1 * d_model) / n_head) % 2 == 0 {
+        let heads1 = if (c1 * d_model).is_multiple_of(n_head)
+            && ((c1 * d_model) / n_head).is_multiple_of(2)
+        {
             n_head
         } else {
             1
         };
-        let heads2 = if d_model % n_head == 0 && (d_model / n_head) % 2 == 0 {
+        let heads2 = if d_model.is_multiple_of(n_head) && (d_model / n_head).is_multiple_of(2) {
             n_head
         } else {
             1
@@ -713,7 +715,7 @@ fn map_qwen_block(
     consumed: &mut Vec<String>,
 ) -> anyhow::Result<()> {
     ensure!(
-        q_heads > 0 && kv_heads > 0 && q_heads % kv_heads == 0,
+        q_heads > 0 && kv_heads > 0 && q_heads.is_multiple_of(kv_heads),
         "invalid query/key-value head counts"
     );
     let q_dim = q_heads * head_dim;
@@ -1030,9 +1032,11 @@ mod tests {
 
     // --- minimal GGUF v3 writer for fixtures -----------------------------
 
+    type TensorRecord = (Vec<u8>, Vec<u64>, u32, u64, Vec<u8>);
+
     struct GgufBuilder {
         meta: Vec<(Vec<u8>, u32, Vec<u8>)>,
-        tensors: Vec<(Vec<u8>, Vec<u64>, u32, u64, Vec<u8>)>,
+        tensors: Vec<TensorRecord>,
         alignment: usize,
     }
 
@@ -1264,7 +1268,7 @@ mod tests {
         let output: Vec<f32> = (0..20).map(|i| i as f32 * 0.5).collect();
         b.tensor_f32("token_embd.weight", &[5, 4], &embed);
         b.tensor_f32("output.weight", &[5, 4], &output);
-        b.tensor_f32("blk.0.attn_q.weight", &[4, 4], &vec![0.0; 16]);
+        b.tensor_f32("blk.0.attn_q.weight", &[4, 4], &[0.0; 16]);
 
         let gguf = Gguf::from_bytes(b.build()).unwrap();
         let conversion = convert_gguf(&gguf).unwrap();

@@ -11,6 +11,7 @@ use crate::{
 
 /// Maps a chunk of `C_l` fine states to one coarse summary.
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum Chunker {
     /// Concatenate and keep the wide vector.
     Concat,

@@ -272,7 +272,7 @@ impl Photon {
         let batch = self.config.cumulative_chunk(levels);
         let prompt_len = prompt.dims()[0];
         assert!(
-            prompt_len > 0 && prompt_len % batch == 0,
+            prompt_len > 0 && prompt_len.is_multiple_of(batch),
             "prompt length {prompt_len} must be a non-zero multiple of the meta-context length {batch}"
         );
 

@@ -101,9 +101,7 @@ mod tests {
         let device = crate::test_device();
         let logits = Tensor::<2>::zeros([3, 5], &device);
         let targets = Tensor::<1, Int>::from_ints([0, 3, 4], &device);
-        let loss: f32 = token_cross_entropy(logits, targets)
-            .into_scalar::<f32>()
-            .into();
+        let loss: f32 = token_cross_entropy(logits, targets).into_scalar::<f32>();
         assert!((loss - (5.0f32).ln()).abs() < 1e-6);
     }
 
@@ -115,9 +113,8 @@ mod tests {
         // X^(0): [8, 8], X^(1): [4, 16].
         let x0 = Tensor::<2>::random([8, 8], burn_tensor::Distribution::Default, &device);
         let x1 = Tensor::<2>::random([4, 16], burn_tensor::Distribution::Default, &device);
-        let loss: f32 = recursive_loss(&[x0.clone(), x1.clone()], &[x0, x1], &h)
-            .into_scalar::<f32>()
-            .into();
+        let loss: f32 =
+            recursive_loss(&[x0.clone(), x1.clone()], &[x0, x1], &h).into_scalar::<f32>();
         assert!(loss.abs() < 1e-5, "loss = {loss}");
         let _ = config;
     }
@@ -128,7 +125,7 @@ mod tests {
         let h = Hierarchy::new(4, &[2]).unwrap();
         let a = Tensor::<2>::from_floats([[1.0, 0.0], [0.0, 1.0]], &device);
         let b = Tensor::<2>::from_floats([[0.0, 1.0], [1.0, 0.0]], &device);
-        let loss: f32 = recursive_loss(&[a], &[b], &h).into_scalar::<f32>().into();
+        let loss: f32 = recursive_loss(&[a], &[b], &h).into_scalar::<f32>();
         assert!((loss - 1.0).abs() < 1e-5, "loss = {loss}");
     }
 

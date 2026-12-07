@@ -205,7 +205,7 @@ impl PhotonConfig {
                 )));
             }
             if level.qk_head_dim.is_none()
-                && (level.hidden % level.heads != 0 || prev % level.heads != 0)
+                && (!level.hidden.is_multiple_of(level.heads) || !prev.is_multiple_of(level.heads))
             {
                 return Err(ConfigError::new(format!(
                     "level {l}: hidden ({}) and input width ({prev}) must be divisible by heads ({}) when head_dim is not set",
@@ -259,7 +259,7 @@ impl PhotonConfig {
         }
 
         let total = self.cumulative_chunk(self.levels());
-        if self.max_seq_len % total != 0 {
+        if !self.max_seq_len.is_multiple_of(total) {
             return Err(ConfigError::new(format!(
                 "max_seq_len ({}) must be divisible by the top-level compression ({total})",
                 self.max_seq_len

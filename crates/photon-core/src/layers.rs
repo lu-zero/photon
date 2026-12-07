@@ -110,7 +110,7 @@ impl RotaryEmbedding {
         device: &Device,
     ) -> Self {
         assert!(
-            rotary_dim > 0 && rotary_dim <= head_dim && rotary_dim % 2 == 0,
+            rotary_dim > 0 && rotary_dim <= head_dim && rotary_dim.is_multiple_of(2),
             "RoPE needs an even rotary_dim in 1..=head_dim"
         );
         let half = rotary_dim / 2;

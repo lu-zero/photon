@@ -110,7 +110,7 @@ pub struct MultiHeadAttention {
 impl MultiHeadAttention {
     /// Build the fused QKV and output projections for plain MHA.
     pub fn new(dim: usize, heads: usize, device: &Device) -> Self {
-        assert!(dim % heads == 0, "dim must be divisible by heads");
+        assert!(dim.is_multiple_of(heads), "dim must be divisible by heads");
         Self::with_gqa(dim, heads, heads, dim / heads, device)
     }
 
@@ -124,7 +124,7 @@ impl MultiHeadAttention {
     ) -> Self {
         assert!(heads > 0 && kv_heads > 0, "heads must be non-zero");
         assert!(
-            heads % kv_heads == 0,
+            heads.is_multiple_of(kv_heads),
             "query heads must be divisible by key/value heads"
         );
         assert!(head_dim > 0, "head_dim must be non-zero");
@@ -252,8 +252,8 @@ mod tests {
             .try_to_vec::<f32>()
             .unwrap();
         // 4x4: rows 0-1 chunk 0, rows 2-3 chunk 1.
-        assert_eq!(mask[0 * 4 + 2], MASK_VALUE);
-        assert_eq!(mask[2 * 4 + 0], MASK_VALUE);
+        assert_eq!(mask[2], MASK_VALUE);
+        assert_eq!(mask[8], MASK_VALUE);
         assert_eq!(mask[3 * 4 + 2], 0.0); // same chunk, past
         assert_eq!(mask[2 * 4 + 3], MASK_VALUE); // same chunk, future
     }

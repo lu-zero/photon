@@ -183,7 +183,7 @@ mod tests {
     fn forward_is_causal_across_chunks() {
         let device = device();
         let model = Photon::new(PhotonConfig::tiny(), &device);
-        let base: Vec<i32> = (0..8).map(|i| i as i32).collect();
+        let base: Vec<i32> = (0..8).collect();
         let mut changed = base.clone();
         changed[5] += 7;
 
