@@ -1,8 +1,8 @@
 # PHOTON draft: design notes
 
 Status: draft, milestones M0-M4 complete (forward pass, schedules, KV cache,
-GGUF converter), plus grouped-query attention, partial RoPE and an approximate
-Qwen3.5 hierarchical warm start.
+GGUF converter), plus grouped-query attention and partial RoPE. Incidental
+experiments are tracked separately in [experiments.md](experiments.md).
 Paper: *PHOTON: Hierarchical Autoregressive Modeling for Lightspeed and
 Memory-Efficient Language Generation*, Ichikawa et al., ACL 2026,
 pp. 38365-38383, <https://aclanthology.org/2026.acl-long.1778/>.
@@ -284,20 +284,11 @@ Implemented:
 - Dense decoder GGUFs (`llama`, `qwen35`) are imported partially: the token
   embedding is copied and the tied or explicit output head is transposed to
   `[d_model, vocab]`. GGUF tokenizer metadata is exported next to the bundle.
-- `qwen35` can additionally warm-start a complete PHOTON bundle. Its
-  hierarchical blocks reuse Qwen full-attention layers: RMSNorm scales and the
-  SwiGLU FFN map directly (the FFN is zero-padded, preserving its function),
-  while attention keeps Qwen's grouped-query layout and partial RoPE (the
-  interleaved q/gate projection contributes only its q half). Chunkers average
-  their chunk, converters copy the latent into each prefix slot, and decoder
-  output projections start as identity. This is an initialization, not a
-  trained PHOTON checkpoint.
 - The round-trip test builds a tiny PHOTON GGUF in memory, converts it, checks
   every tensor, loads it into a `Photon`, and re-exports an identical bundle.
-- Real-weight smoke tests with `Qwen3.5-0.8B-Q4_K_M.gguf`: the embedding/head
-  only bundle is 1.9 GB (2 imported tensors, 319 skipped); the warm-started
-  bundle is 2.3 GB with all 65 PHOTON tensors (283 source tensors skipped) and
-  loads strictly in the bundle runner for a 16-token forward pass.
+
+Warm-start and real-weight comparison experiments are documented separately in
+[experiments.md](experiments.md).
 
 The PHOTON GGUF schema:
 
@@ -309,9 +300,8 @@ The PHOTON GGUF schema:
 - tensor names from `photon_core::bundle::names` (`token_embd.weight`,
   `lm_head.*`, `level.{l}.enc.*`, `level.{l}.dec.*`).
 
-Not yet done: using every source layer (the warm start maps four Qwen
-full-attention layers), QK normalization, and support for further GGUF
-architectures beyond `photon`, `llama` and `qwen35`.
+Not yet done: support for further GGUF architectures beyond `photon`, `llama`
+and `qwen35`.
 
 ## 9. Decisions and open questions
 

@@ -13,9 +13,9 @@ implementations; work from the paper and this tree.
 
 This tree was largely written with an agent. Be skeptical of existing code,
 comments and docs: a pattern being there does not make it correct. Numerical
-claims need a test or a recorded measurement. The Qwen warm start in particular
-is an approximate initialization, not a faithful conversion; do not describe it
-as quality-preserving.
+claims need a test or a recorded measurement. The Qwen warm start in
+`docs/experiments.md` in particular is an approximate initialization, not a
+faithful conversion; do not describe it as quality-preserving.
 
 ## Working here
 
@@ -92,7 +92,7 @@ as quality-preserving.
   assume a GPU exists.
 - JSON is the canonical bundle interchange. `PHOTONB1` is our compact binary
   container, not a format defined by the paper.
-- The Qwen warm start maps embedding/head exactly and hierarchical weights
-  approximately. It is not a replacement for training or distillation.
+- The Qwen warm start is a parked experiment (`docs/experiments.md`), not a
+  conversion path. It is not a replacement for training or distillation.
 - `crates/model-loader` is vendored from burn-vllm under MIT. Do not add its
   architecture-specific `models` module back without a reason.

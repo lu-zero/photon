@@ -19,18 +19,16 @@ Lightspeed and Memory-Efficient Language Generation*, ACL 2026, pp. 38365-38383,
 - KV-cached decoding for the top-level encoder and local decoders,
 - named JSON and compact `PHOTONB1` weight bundles,
 - a GGUF converter with PHOTON, LLaMA-family and Qwen3.5 import paths,
-- optional grouped-query attention and partial RoPE,
-- an approximate Qwen3.5 warm start for the hierarchical weights.
+- optional grouped-query attention and partial RoPE.
 
-The warm start is an initialization, not a trained conversion: it preserves
-the embedding/output head and maps Transformer weights where the shapes allow,
-but PHOTON's hierarchy is not a re-parameterization of a dense decoder. See
-`docs/design.md` for the architecture notes and the measured limits.
+Incidental experiments, including the parked Qwen3.5 warm start, are documented
+in `docs/experiments.md`.
 
 ## Layout
 
 ```text
 docs/design.md        architecture notes, decisions and milestones
+docs/experiments.md   incidental experiments and their measurements
 crates/model-loader   vendored GGUF/GGML loader (MIT, from burn-vllm)
 crates/photon-core    config, chunking, encoder/decoder, losses, generation, bundles
 crates/photon-cli     tiny demo binary
@@ -71,8 +69,8 @@ cargo run -p photon-convert -- bundle model.photon
 ```
 
 PHOTON-architecture GGUFs convert completely. Dense decoder GGUFs (LLaMA-family
-and Qwen3.5) import the embedding and output head; Qwen3.5 additionally gets the
-warm-started hierarchy described above.
+and Qwen3.5) import the embedding and output head. Qwen3.5 also has an
+experimental warm start, documented in `docs/experiments.md`.
 
 ## Roadmap
 

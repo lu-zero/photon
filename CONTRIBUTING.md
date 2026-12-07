@@ -35,8 +35,8 @@ format.
 
 `photon-convert` reads GGUF metadata and tensors through `model-loader`, builds
 a `PhotonConfig`, and writes a `PhotonBundle`. PHOTON GGUFs convert completely.
-LLaMA-family and Qwen3.5 GGUFs import the embedding and output head; Qwen3.5
-also gets a warm-started hierarchy.
+LLaMA-family and Qwen3.5 GGUFs import the embedding and output head. Qwen3.5
+also has an experimental warm start; see `docs/experiments.md`.
 
 `model-loader` is vendored from
 [burn-vllm](https://github.com/theoparis/burn-vllm) under MIT. Keep it
@@ -85,16 +85,12 @@ If you change the bundle schema or the binary layout, update
 `docs/design.md` together. Old bundles are not guaranteed to survive a format
 change, but the `PHOTONB1` magic and version behavior must stay explicit.
 
-## Warm start and comparisons
+## Experiments
 
-The Qwen3.5 warm start is an initialization, not a trained conversion. It maps
-the embedding and tied head exactly, maps Qwen RMSNorm/SwiGLU weights where the
-shapes allow, and adapts attention to PHOTON's GQA/partial-RoPE layout.
-Chunkers, converters and output projections use structured initializers.
-
-If you change the mapping, record a comparison: token ids, the PHOTON row being
-compared, cosine, MSE, top-1 agreement and top-k overlap. Do not claim quality
-or efficiency from a warm start alone.
+Incidental experiments live in `docs/experiments.md`. If you change the Qwen
+warm start, record the token ids, the PHOTON row being compared, cosine, MSE,
+top-1 agreement and top-k overlap there. Do not claim quality or efficiency
+from a warm start alone.
 
 ## Licensing
 
