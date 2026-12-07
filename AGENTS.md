@@ -87,7 +87,8 @@ faithful conversion; do not describe it as quality-preserving.
 - Chunks are contiguous. The converter conditions chunk `g` on the previous
   level-`l` latent, shifted right with a learned start.
 - `heads`, `kv_heads`, `head_dim` and `rope_dim` are configurable; their
-  defaults reproduce the paper's uniform MHA and full-width RoPE.
+  defaults reproduce the paper's uniform MHA and full-width RoPE. `qk_norm`
+  and `attn_gate` are optional exact Qwen features, not paper defaults.
 - The default backend is Burn `flex`. CubeCL CPU/CUDA/WGPU are opt-in; do not
   assume a GPU exists.
 - JSON is the canonical bundle interchange. `PHOTONB1` is our compact binary

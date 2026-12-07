@@ -74,7 +74,7 @@ impl LocalContextDecoder {
         assert!(head_dim > 0, "head width must be non-zero");
         let blocks = (0..cfg.decoder_layers)
             .map(|_| {
-                TransformerBlock::with_gqa(
+                let mut block = TransformerBlock::with_gqa(
                     out_dim,
                     cfg.heads,
                     cfg.kv_heads(),
@@ -82,7 +82,14 @@ impl LocalContextDecoder {
                     cfg.ffn_mult * out_dim,
                     norm_eps,
                     device,
-                )
+                );
+                if cfg.qk_norm {
+                    block.attn.enable_qk_norm(norm_eps, device);
+                }
+                if cfg.attn_gate {
+                    block.attn.enable_gate(device);
+                }
+                block
             })
             .collect();
         Self {

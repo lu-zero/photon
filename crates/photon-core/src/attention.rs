@@ -2,7 +2,7 @@
 
 use burn_tensor::{Device, Tensor, TensorData, activation};
 
-use crate::layers::{Linear, RotaryEmbedding};
+use crate::layers::{Linear, RmsNorm, RotaryEmbedding};
 
 /// Large negative number used for masked attention scores.
 pub const MASK_VALUE: f32 = -1.0e9;
@@ -105,6 +105,12 @@ pub struct MultiHeadAttention {
     pub heads: usize,
     pub kv_heads: usize,
     pub head_dim: usize,
+    /// Optional per-head RMSNorm on queries before RoPE.
+    pub q_norm: Option<RmsNorm>,
+    /// Optional per-head RMSNorm on keys before RoPE.
+    pub k_norm: Option<RmsNorm>,
+    /// Optional gate on the attention context, applied before `out`.
+    pub gate: Option<Linear>,
 }
 
 impl MultiHeadAttention {
@@ -136,7 +142,22 @@ impl MultiHeadAttention {
             heads,
             kv_heads,
             head_dim,
+            q_norm: None,
+            k_norm: None,
+            gate: None,
         }
+    }
+
+    /// Enable per-head RMSNorm on queries and keys.
+    pub fn enable_qk_norm(&mut self, eps: f64, device: &Device) {
+        self.q_norm = Some(RmsNorm::new(self.head_dim, eps, device));
+        self.k_norm = Some(RmsNorm::new(self.head_dim, eps, device));
+    }
+
+    /// Enable the sigmoid gate on the attention context.
+    pub fn enable_gate(&mut self, device: &Device) {
+        let dim = self.qkv.weight.dims()[0];
+        self.gate = Some(Linear::new(dim, self.q_dim(), device));
     }
 
     /// Total width of the query projection.
@@ -174,6 +195,7 @@ impl MultiHeadAttention {
         );
         let q_dim = self.q_dim();
         let kv_dim = self.kv_dim();
+        let gate = self.gate.as_ref().map(|gate| gate.forward(x.clone()));
         let qkv = self.qkv.forward(x);
         let q = qkv.clone().narrow(1, 0, q_dim);
         let k = qkv.clone().narrow(1, q_dim, kv_dim);
@@ -182,14 +204,20 @@ impl MultiHeadAttention {
         let heads = self.heads;
         let kv_heads = self.kv_heads;
         let head_dim = self.head_dim;
-        let q = rope.apply(
-            q.reshape([seq, heads, head_dim]).swap_dims(0, 1),
-            rope_offset,
-        );
-        let k = rope.apply(
-            k.reshape([seq, kv_heads, head_dim]).swap_dims(0, 1),
-            rope_offset,
-        );
+        let mut q = q.reshape([seq, heads, head_dim]);
+        let mut k = k.reshape([seq, kv_heads, head_dim]);
+        if let Some(norm) = &self.q_norm {
+            q = norm
+                .forward(q.reshape([seq * heads, head_dim]))
+                .reshape([seq, heads, head_dim]);
+        }
+        if let Some(norm) = &self.k_norm {
+            k = norm
+                .forward(k.reshape([seq * kv_heads, head_dim]))
+                .reshape([seq, kv_heads, head_dim]);
+        }
+        let q = rope.apply(q.swap_dims(0, 1), rope_offset);
+        let k = rope.apply(k.swap_dims(0, 1), rope_offset);
         let v = v.reshape([seq, kv_heads, head_dim]).swap_dims(0, 1);
 
         cache.append(k, v);
@@ -216,6 +244,10 @@ impl MultiHeadAttention {
         let weights = activation::softmax(scores, 2);
         let context = weights.matmul(v_all);
         let merged = context.swap_dims(0, 1).reshape([seq, q_dim]);
+        let merged = match gate {
+            Some(gate) => merged.mul(activation::sigmoid(gate)),
+            None => merged,
+        };
         self.out.forward(merged)
     }
 }
@@ -347,6 +379,31 @@ mod tests {
                     .sum::<f32>();
         }
         for (a, b) in got.iter().zip(&expected) {
+            assert!((a - b).abs() < 1e-5, "{a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn qk_norm_and_gate_match_cached_recompute() {
+        let device = crate::test_device();
+        let mut attn = MultiHeadAttention::with_gqa(8, 4, 2, 2, &device);
+        attn.enable_qk_norm(1e-5, &device);
+        attn.enable_gate(&device);
+        let rope = RotaryEmbedding::new(2, 16, 10_000.0, &device);
+        let x = Tensor::<2>::from_data(
+            TensorData::new(
+                (0..40).map(|i| (i as f32 * 0.11).sin()).collect::<Vec<_>>(),
+                [5, 8],
+            ),
+            &device,
+        );
+        let full = to_vec(attn.forward(x.clone(), &rope, 0));
+
+        let mut cache = KvCache::new();
+        let first = attn.forward_cached(x.clone().narrow(0, 0, 2), &rope, 0, &mut cache);
+        let second = attn.forward_cached(x.narrow(0, 2, 3), &rope, 2, &mut cache);
+        let incremental = [to_vec(first), to_vec(second)].concat();
+        for (a, b) in full.iter().zip(&incremental) {
             assert!((a - b).abs() < 1e-5, "{a} vs {b}");
         }
     }

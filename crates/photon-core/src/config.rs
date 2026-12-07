@@ -56,6 +56,13 @@ pub struct LevelConfig {
     /// Number of rotary dimensions per head (`head_dim` when absent).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rope_dim: Option<usize>,
+    /// Apply per-head RMSNorm to queries and keys before RoPE.
+    #[serde(default)]
+    pub qk_norm: bool,
+    /// Apply a sigmoid gate to the attention context before the output
+    /// projection.
+    #[serde(default)]
+    pub attn_gate: bool,
     /// `R_l`: conditioning vectors produced by the converter.
     pub converter_rank: usize,
     /// Transformer blocks in the context encoder `F^(l)`.
@@ -86,6 +93,8 @@ impl LevelConfig {
             kv_heads: None,
             qk_head_dim: None,
             rope_dim: None,
+            qk_norm: false,
+            attn_gate: false,
             converter_rank,
             encoder_layers: 1,
             decoder_layers: 1,

@@ -10,8 +10,10 @@ use crate::{
 /// Optional outputs of a forward pass.
 #[derive(Debug)]
 pub struct PhotonOutput {
-    /// Token logits `[T, vocab]`.
-    pub logits: Tensor<2>,
+    /// Reconstruction logits `[T, vocab]`: row `t` predicts token `t` from
+    /// tokens `< t`. This is the internal convention, not the shifted causal-LM
+    /// contract; use [`Photon::next_token_logits`] for the latter.
+    pub reconstruction_logits: Tensor<2>,
     /// `X̂^(l-1)` for `l = 1..=L`, finest first: index 0 is `X̂^(0)`.
     pub reconstructions: Vec<Tensor<2>>,
     /// `X^(l)` for `l = 0..=L`: index 0 is the token embedding.
@@ -103,6 +105,20 @@ impl Photon {
 
     /// Run the full encoder/decoder hierarchy on `[T]` token ids.
     pub fn forward(&self, tokens: Tensor<1, Int>) -> PhotonOutput {
+        self.forward_with_prefix(tokens, false)
+    }
+
+    /// Diagnostic forward that conditions each chunk on the true encoder-side
+    /// latent instead of the reconstructed one.
+    ///
+    /// This is non-causal and must never be used for generation. It measures
+    /// how much of the hierarchy's error comes from the converter/interface
+    /// rather than the local decoder itself.
+    pub fn forward_oracle(&self, tokens: Tensor<1, Int>) -> PhotonOutput {
+        self.forward_with_prefix(tokens, true)
+    }
+
+    fn forward_with_prefix(&self, tokens: Tensor<1, Int>, oracle_prefix: bool) -> PhotonOutput {
         let seq_len = tokens.dims()[0];
         let hierarchy = Hierarchy::new(seq_len, &self.chunk_lens())
             .unwrap_or_else(|err| panic!("cannot build hierarchy for {seq_len} tokens: {err}"));
@@ -119,24 +135,59 @@ impl Photon {
         let mut reconstructions = vec![None; levels];
         for l in (1..=levels).rev() {
             let units = hierarchy.units(l);
-            let prev = shift_right(x_hat, &self.start_latents[l - 1], units);
+            let source = if oracle_prefix {
+                encoder_states[l].clone()
+            } else {
+                x_hat.clone()
+            };
+            let prev = shift_right(source, &self.start_latents[l - 1], units);
             let target = encoder_states[l - 1].clone();
             x_hat = self.decoder[l - 1].forward_teacher(prev, target);
             reconstructions[l - 1] = Some(x_hat.clone());
         }
 
-        let logits = self.lm_head.forward(x_hat);
+        let reconstruction_logits = self.lm_head.forward(x_hat);
         PhotonOutput {
-            logits,
+            reconstruction_logits,
             reconstructions: reconstructions.into_iter().map(Option::unwrap).collect(),
             encoder_states,
             hierarchy,
         }
     }
 
-    /// Token logits only.
-    pub fn logits(&self, tokens: Tensor<1, Int>) -> Tensor<2> {
-        self.forward(tokens).logits
+    /// Internal reconstruction logits: row `t` predicts token `t`.
+    pub fn reconstruction_logits(&self, tokens: Tensor<1, Int>) -> Tensor<2> {
+        self.forward(tokens).reconstruction_logits
+    }
+
+    /// Public causal-LM logits: row `t` predicts token `t + 1`.
+    ///
+    /// Rows before the last are the internal reconstruction rows shifted by
+    /// one. The last row is the first step of the next chunk, which is the
+    /// same computation generation uses for its first token.
+    pub fn next_token_logits(&self, tokens: Tensor<1, Int>) -> Tensor<2> {
+        let out = self.forward(tokens);
+        let [seq, _vocab] = out.reconstruction_logits.dims();
+        let last_parent = out.encoder_states[1]
+            .clone()
+            .narrow(0, out.encoder_states[1].dims()[0] - 1, 1)
+            .squeeze_dim::<1>(0);
+        let prefix = self.decoder[0]
+            .converter
+            .forward(last_parent.unsqueeze_dim::<2>(0))
+            .squeeze_dim::<2>(0);
+        let cache = self.decoder[0].local.start(&prefix);
+        let final_logits = self.lm_head.forward(cache.last.unsqueeze_dim::<2>(0));
+        if seq == 1 {
+            return final_logits;
+        }
+        Tensor::cat(
+            vec![
+                out.reconstruction_logits.narrow(0, 1, seq - 1),
+                final_logits,
+            ],
+            0,
+        )
     }
 }
 
@@ -170,13 +221,76 @@ mod tests {
         let config = PhotonConfig::tiny();
         let model = Photon::new(config, &device);
         let out = model.forward(tokens(8, 64, &device));
-        assert_eq!(out.logits.dims(), [8, 64]);
+        assert_eq!(out.reconstruction_logits.dims(), [8, 64]);
         assert_eq!(out.encoder_states[0].dims(), [8, 8]);
         assert_eq!(out.encoder_states[1].dims(), [4, 16]);
         assert_eq!(out.encoder_states[2].dims(), [2, 16]);
         assert_eq!(out.reconstructions[0].dims(), [8, 8]);
         assert_eq!(out.reconstructions[1].dims(), [4, 16]);
         assert_eq!(out.hierarchy.units(2), 2);
+    }
+
+    #[test]
+    fn oracle_prefix_changes_only_lower_levels() {
+        let device = device();
+        let model = Photon::new(PhotonConfig::tiny(), &device);
+        let prompt = tokens(8, 64, &device);
+        let normal = model.forward(prompt.clone());
+        let oracle = model.forward_oracle(prompt);
+
+        let top = |out: &PhotonOutput| -> Vec<f32> {
+            out.reconstructions[1]
+                .clone()
+                .into_data()
+                .try_to_vec()
+                .unwrap()
+        };
+        let fine = |out: &PhotonOutput| -> Vec<f32> {
+            out.reconstructions[0]
+                .clone()
+                .into_data()
+                .try_to_vec()
+                .unwrap()
+        };
+        assert_eq!(top(&normal), top(&oracle));
+        assert_ne!(fine(&normal), fine(&oracle));
+    }
+
+    #[test]
+    fn next_token_logits_shift_and_final_step() {
+        let device = device();
+        let model = Photon::new(PhotonConfig::tiny(), &device);
+        let prompt = tokens(4, 64, &device);
+        let internal: Vec<f32> = model
+            .forward(prompt.clone())
+            .reconstruction_logits
+            .into_data()
+            .try_to_vec()
+            .unwrap();
+        let public: Vec<f32> = model
+            .next_token_logits(prompt.clone())
+            .into_data()
+            .try_to_vec()
+            .unwrap();
+        let vocab = 64;
+        for t in 0..3 {
+            for d in 0..vocab {
+                assert_eq!(public[t * vocab + d], internal[(t + 1) * vocab + d]);
+            }
+        }
+        let final_row = &public[3 * vocab..4 * vocab];
+        let expected = final_row
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap()
+            .0 as i32;
+        let generated: Vec<i32> = model
+            .generate_greedy(prompt, crate::generate::GenerateConfig::hierarchical(1))
+            .into_data()
+            .try_to_vec()
+            .unwrap();
+        assert_eq!(generated[4], expected);
     }
 
     #[test]
@@ -189,13 +303,13 @@ mod tests {
 
         let a = model
             .forward(Tensor::<1, Int>::from_ints(base.as_slice(), &device))
-            .logits
+            .reconstruction_logits
             .into_data()
             .try_to_vec::<f32>()
             .unwrap();
         let b = model
             .forward(Tensor::<1, Int>::from_ints(changed.as_slice(), &device))
-            .logits
+            .reconstruction_logits
             .into_data()
             .try_to_vec::<f32>()
             .unwrap();

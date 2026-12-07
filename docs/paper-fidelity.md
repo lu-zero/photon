@@ -10,10 +10,11 @@ Items marked "paper-silent" are not bugs.
 
 | Area | Paper / verification reading | Our draft | Action |
 | --- | --- | --- | --- |
-| Public logits | Internal `recon_state[t]` predicts token `t` from `<t`; the public HF contract shifts by one: `logits[:, t]` predicts `t+1`, with the final position computed as the first step of the next chunk | `Photon::forward` and `Photon::logits` return the unshifted internal rows | **High priority.** Add a shifted public API, or rename the current one to make the convention explicit |
+| Public logits | Internal `recon_state[t]` predicts token `t` from `<t`; the public HF contract shifts by one: `logits[:, t]` predicts `t+1`, with the final position computed as the first step of the next chunk | `Photon::forward` returns internal rows; `Photon::next_token_logits` implements the shifted contract | Done. Keep the two APIs clearly named |
 | Converter rank `R_l` | ACL Table 16 parameter counts uniquely imply `R_l = 2` | Configurable; tiny uses 2, the Qwen warm start uses 4 | Add a paper preset with `R_l = 2`; keep the override for experiments |
 | Token embedders | 600M paper preset has separate encoder/decoder embedders (416 vs 1664); latent levels share a width | One `D_0` embedding for both sides | Deliberate simplification. Decide whether to add a decoder-side embedder before claiming paper-scale fidelity |
 | Chunker | Level 1 is parameter-free concatenation; projected chunkers are RMSNorm over the concatenation plus a biased linear | Level 1 is concatenation; level 2 is a plain linear with no norm | Add an optional RMSNorm to the projected chunker |
+| QK norm / gate | Per-head RMSNorm on q/k before RoPE; sigmoid gate on the attention context before the output projection | Optional `qk_norm` and `attn_gate`; Qwen tensors map into them | Done. Measured 0.620 vs 0.629 baseline, so they are not the bottleneck |
 | Local decoder input | `[prefix; shifted teacher states (C-1)]`; attention span `R + C - 1` | `[prefix; targets (C)]`, reading positions `R-1 .. R+C-2`; the extra final target is never attended by the read positions | Semantically equivalent in teacher forcing. Trim to `C-1` inputs for clarity and cache size |
 | Attention span | `R_l + C_l - 1` | Design notes sometimes say `R_l + C_l` | Correct the notes; the implementation's effective span is already `R+C-1` |
 | HierGen | The paper uses "HierGen" in two non-equivalent senses: encoder-consistent re-encoding, and Definition B.2 (fix one top state, decode a meta-context, then re-encode) | We implement the encoder-consistent schedule | Document both; add the Definition B.2 mode if we need it for comparisons |
@@ -68,8 +69,8 @@ cited. The layer-order change is a heuristic, not a validated improvement.
 
 ## Next actions
 
-1. Fix or rename the public logits API (highest impact).
-2. Add a paper-fidelity preset: `R_l = 2`, explicit FFN widths, `alpha = 0`.
-3. Add the projected chunker's RMSNorm.
-4. Decide on the separate decoder embedder and the Definition B.2 HierGen mode.
-5. Re-run any Qwen warm-start comparison with the shifted contract.
+1. Add a paper-fidelity preset: `R_l = 2`, explicit FFN widths, `alpha = 0`.
+2. Add the projected chunker's RMSNorm.
+3. Decide on the separate decoder embedder and the Definition B.2 HierGen mode.
+4. Keep `forward` (reconstruction convention) and `next_token_logits` (public
+   contract) clearly separated in docs and tests.

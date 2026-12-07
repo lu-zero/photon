@@ -79,7 +79,7 @@ impl EncoderLevel {
         let head_dim = cfg.head_dim_for(cfg.hidden);
         let blocks = (0..cfg.encoder_layers)
             .map(|_| {
-                TransformerBlock::with_gqa(
+                let mut block = TransformerBlock::with_gqa(
                     cfg.hidden,
                     cfg.heads,
                     cfg.kv_heads(),
@@ -87,7 +87,14 @@ impl EncoderLevel {
                     cfg.ffn_hidden(),
                     norm_eps,
                     device,
-                )
+                );
+                if cfg.qk_norm {
+                    block.attn.enable_qk_norm(norm_eps, device);
+                }
+                if cfg.attn_gate {
+                    block.attn.enable_gate(device);
+                }
+                block
             })
             .collect();
         Self {

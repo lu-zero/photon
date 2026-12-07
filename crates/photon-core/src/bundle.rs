@@ -208,6 +208,16 @@ fn put_block(map: &mut BTreeMap<String, TensorEntry>, prefix: &str, block: &Tran
         &block.attn.out.weight,
     );
     put(map, format!("{prefix}.attn.out.bias"), &block.attn.out.bias);
+    if let Some(norm) = &block.attn.q_norm {
+        put(map, format!("{prefix}.attn.q_norm.gamma"), &norm.gamma);
+    }
+    if let Some(norm) = &block.attn.k_norm {
+        put(map, format!("{prefix}.attn.k_norm.gamma"), &norm.gamma);
+    }
+    if let Some(gate) = &block.attn.gate {
+        put(map, format!("{prefix}.attn.gate.weight"), &gate.weight);
+        put(map, format!("{prefix}.attn.gate.bias"), &gate.bias);
+    }
     put(
         map,
         format!("{prefix}.ffn_norm.gamma"),
@@ -238,6 +248,8 @@ fn load_block(
     heads: usize,
     kv_heads: usize,
     head_dim: usize,
+    qk_norm: bool,
+    attn_gate: bool,
     eps: f64,
     device: &Device,
 ) -> Result<TransformerBlock, BundleError> {
@@ -265,6 +277,22 @@ fn load_block(
         need2(format!("{prefix}.attn.out.weight"), [q_dim, dim])?,
         need1(format!("{prefix}.attn.out.bias"), [dim])?,
     );
+    if qk_norm {
+        block.attn.q_norm = Some(crate::layers::RmsNorm {
+            gamma: need1(format!("{prefix}.attn.q_norm.gamma"), [head_dim])?,
+            eps,
+        });
+        block.attn.k_norm = Some(crate::layers::RmsNorm {
+            gamma: need1(format!("{prefix}.attn.k_norm.gamma"), [head_dim])?,
+            eps,
+        });
+    }
+    if attn_gate {
+        block.attn.gate = Some(crate::layers::Linear::from_parts(
+            need2(format!("{prefix}.attn.gate.weight"), [dim, q_dim])?,
+            need1(format!("{prefix}.attn.gate.bias"), [q_dim])?,
+        ));
+    }
     block.ffn_norm = crate::layers::RmsNorm {
         gamma: need1(format!("{prefix}.ffn_norm.gamma"), [dim])?,
         eps,
@@ -424,6 +452,8 @@ impl Photon {
                         cfg.heads,
                         cfg.kv_heads(),
                         cfg.head_dim_for(dim),
+                        cfg.qk_norm,
+                        cfg.attn_gate,
                         model.config.norm_eps,
                         device,
                     )?;
@@ -458,6 +488,8 @@ impl Photon {
                         cfg.heads,
                         cfg.kv_heads(),
                         cfg.head_dim_for(dim),
+                        cfg.qk_norm,
+                        cfg.attn_gate,
                         model.config.norm_eps,
                         device,
                     )?;

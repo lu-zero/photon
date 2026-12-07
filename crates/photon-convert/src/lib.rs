@@ -51,6 +51,8 @@ pub mod schema {
         "kv_heads",
         "head_dim",
         "rope_dim",
+        "qk_norm",
+        "attn_gate",
         "converter_rank",
         "encoder_layers",
         "decoder_layers",
@@ -192,6 +194,14 @@ pub fn config_from_gguf(gguf: &Gguf) -> anyhow::Result<PhotonConfig> {
         level.kv_heads = gguf.meta_usize(&field("kv_heads")).ok();
         level.qk_head_dim = gguf.meta_usize(&field("head_dim")).ok();
         level.rope_dim = gguf.meta_usize(&field("rope_dim")).ok();
+        level.qk_norm = gguf
+            .meta_usize(&field("qk_norm"))
+            .map(|v| v != 0)
+            .unwrap_or(false);
+        level.attn_gate = gguf
+            .meta_usize(&field("attn_gate"))
+            .map(|v| v != 0)
+            .unwrap_or(false);
         levels.push(level);
     }
 
@@ -580,9 +590,18 @@ fn identity_entry(dim: usize) -> TensorEntry {
 /// trained PHOTON checkpoint.
 fn qwen35_warm_conversion(
     gguf: &Gguf,
-    config: PhotonConfig,
+    mut config: PhotonConfig,
     layers: &[usize],
 ) -> anyhow::Result<Conversion> {
+    let has_qk_norm = layers.iter().any(|l| {
+        gguf.tensors
+            .contains_key(&format!("blk.{l}.attn_q_norm.weight"))
+    });
+    for level in &mut config.levels {
+        level.qk_norm = has_qk_norm;
+        level.attn_gate = true;
+    }
+
     let mut tensors = BTreeMap::new();
     let mut consumed = Vec::new();
 
@@ -651,6 +670,8 @@ fn qwen35_warm_conversion(
                 cfg.heads,
                 cfg.kv_heads(),
                 cfg.head_dim_for(cfg.hidden),
+                cfg.qk_norm,
+                cfg.attn_gate,
                 &mut tensors,
                 &mut consumed,
             )?;
@@ -676,6 +697,8 @@ fn qwen35_warm_conversion(
                 cfg.heads,
                 cfg.kv_heads(),
                 cfg.head_dim_for(prev),
+                cfg.qk_norm,
+                cfg.attn_gate,
                 &mut tensors,
                 &mut consumed,
             )?;
@@ -711,6 +734,8 @@ fn map_qwen_block(
     q_heads: usize,
     kv_heads: usize,
     head_dim: usize,
+    qk_norm: bool,
+    attn_gate: bool,
     tensors: &mut BTreeMap<String, TensorEntry>,
     consumed: &mut Vec<String>,
 ) -> anyhow::Result<()> {
@@ -760,6 +785,27 @@ fn map_qwen_block(
     let src_heads = q.shape[0] / (2 * src_head_dim);
     ensure!(src_heads > 0, "cannot infer the source head count");
 
+    if qk_norm {
+        for (suffix, target) in [
+            ("attn_q_norm.weight", format!("{prefix}.attn.q_norm.gamma")),
+            ("attn_k_norm.weight", format!("{prefix}.attn.k_norm.gamma")),
+        ] {
+            let norm = source(suffix)?;
+            ensure!(
+                norm.shape == [src_head_dim],
+                "{suffix} shape {:?}",
+                norm.shape
+            );
+            tensors.insert(
+                target,
+                TensorEntry {
+                    shape: vec![head_dim],
+                    data: fit_vec(&norm.data, head_dim),
+                },
+            );
+        }
+    }
+
     let qkv_cols = q_dim + 2 * kv_dim;
     let mut qkv = vec![0.0f32; dim * qkv_cols];
     for i in 0..dim {
@@ -793,6 +839,27 @@ fn map_qwen_block(
         format!("{prefix}.attn.qkv.bias"),
         zeros_entry(vec![qkv_cols]),
     );
+
+    if attn_gate {
+        let mut gate = vec![0.0f32; dim * q_dim];
+        for i in 0..dim {
+            for h in 0..q_heads {
+                let src_q_head = h % src_heads;
+                for d in 0..head_dim.min(src_head_dim) {
+                    let gate_row = src_q_head * (2 * src_head_dim) + src_head_dim + d;
+                    gate[i * q_dim + h * head_dim + d] = q.data[gate_row * dim + i];
+                }
+            }
+        }
+        tensors.insert(
+            format!("{prefix}.attn.gate.weight"),
+            TensorEntry {
+                shape: vec![dim, q_dim],
+                data: gate,
+            },
+        );
+        tensors.insert(format!("{prefix}.attn.gate.bias"), zeros_entry(vec![q_dim]));
+    }
 
     let src_ctx = out.shape[1];
     let mut out_data = vec![0.0f32; q_dim * dim];
@@ -1179,6 +1246,8 @@ mod tests {
             if let Some(rope_dim) = level.rope_dim {
                 b.meta_u32(&field("rope_dim"), rope_dim as u32);
             }
+            b.meta_u32(&field("qk_norm"), level.qk_norm as u32);
+            b.meta_u32(&field("attn_gate"), level.attn_gate as u32);
             b.meta_u32(&field("converter_rank"), level.converter_rank as u32);
             b.meta_u32(&field("encoder_layers"), level.encoder_layers as u32);
             b.meta_u32(&field("decoder_layers"), level.decoder_layers as u32);
@@ -1356,6 +1425,8 @@ mod tests {
 
         b.tensor_f32("blk.0.attn_norm.weight", &[4], &[1.0; 4]);
         b.tensor_f32("blk.0.post_attention_norm.weight", &[4], &[1.0; 4]);
+        b.tensor_f32("blk.0.attn_q_norm.weight", &[2], &[1.0; 2]);
+        b.tensor_f32("blk.0.attn_k_norm.weight", &[2], &[1.0; 2]);
         b.tensor_f32(
             "blk.0.attn_q.weight",
             &[8, 4],
@@ -1399,6 +1470,8 @@ mod tests {
         assert_eq!(level.kv_heads, Some(1));
         assert_eq!(level.qk_head_dim, Some(2));
         assert_eq!(level.rope_dim, Some(2));
+        assert!(level.qk_norm);
+        assert!(level.attn_gate);
 
         let device = Device::flex();
         let expected = Photon::new(conversion.bundle.config.clone(), &device).to_bundle();

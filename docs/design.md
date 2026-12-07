@@ -295,8 +295,9 @@ The PHOTON GGUF schema:
 - `general.architecture = "photon"`,
 - `photon.{vocab_size,d_model,max_seq_len,recursive_weight,norm_eps,level_count}`
   and per level `photon.level.{l}.{chunk_len,hidden,heads,kv_heads,head_dim,
-  rope_dim,converter_rank,encoder_layers,decoder_layers,ffn_mult,chunker,
-  rope_theta}` (`kv_heads`, `head_dim` and `rope_dim` are optional),
+  rope_dim,qk_norm,attn_gate,converter_rank,encoder_layers,decoder_layers,
+  ffn_mult,chunker,rope_theta}` (`kv_heads`, `head_dim` and `rope_dim` are
+  optional),
 - tensor names from `photon_core::bundle::names` (`token_embd.weight`,
   `lm_head.*`, `level.{l}.enc.*`, `level.{l}.dec.*`).
 
@@ -321,6 +322,9 @@ Decisions made in this draft:
 - **Optional GQA and partial RoPE.** `LevelConfig` can override `kv_heads`,
   `head_dim` and `rope_dim` for importing real decoders. Their defaults
   reproduce the paper's uniform multi-head attention and full-width RoPE.
+  `qk_norm` and `attn_gate` add per-head QK RMSNorm and a sigmoid context gate.
+  MRoPE sections are not implemented: for text-only input every position axis
+  is the same, so the section split does not change the rotation.
 
 Open questions from the paper:
 

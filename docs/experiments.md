@@ -68,6 +68,21 @@ The Qwen oracle came from llama.cpp on CPU. The dense Qwen path in burn-vllm
 could not execute on this host's CubeCL CPU runtime (`qmatmul` failed LLVM
 verification), so that runtime was not used for the comparison.
 
+Follow-up diagnostics at the aligned row 10:
+
+| Variant | Cosine | Top-1 | Top-5 overlap |
+| --- | ---: | --- | --- |
+| Warm start | 0.629 | disagree | 0/5 |
+| Oracle converter prefix | 0.599 | disagree | 1/5 |
+| Exact QK RMSNorm + sigmoid gate | 0.620 | disagree | 1/5 |
+| No-hierarchy bigram | 0.808 | disagree | n/a |
+
+Neither a perfect prefix nor the exact attention features improves the aligned
+cosine. QK norm and gate are still correct additions, but they are not the
+bottleneck. The remaining gap is in how the dense blocks are placed into the
+hierarchy and local decoder, not in a single missing operation or converter
+calibration.
+
 ### Interpretation
 
 The warm start preserves exact pieces but does not preserve the model. The
@@ -80,17 +95,14 @@ That is consistent with a weak initialization, not with a conversion.
 
 ### Follow-ups
 
-- Fix or rename the public logits API first: our rows are the unshifted
-  reconstruction convention, not the HF causal-LM contract.
-- Represent Qwen's per-head QK RMSNorm, sigmoid attention gate and rope section
-  layout exactly.
+- Keep the internal reconstruction logits clearly separated from the shifted
+  public API.
+- MRoPE sections are a no-op for text-only positions; revisit only for
+  multimodal inputs.
 - Exploit head and FFN-neuron permutation symmetries before copying weights.
-- Measure an oracle-prefix upper bound: inject Qwen's chunk-boundary states as
-  the converter prefix. If that is still poor, the limit is PHOTON's bounded
-  local attention, not the weight mapping.
-- Try closed-form alignment (Procrustes/CCA/ridge on calibration activations)
-  for the converter, start latents and output projections.
-- Only then consider distillation or training. Weight transfer alone is not a
+- Closed-form converter calibration is lower priority after the oracle-prefix
+  result; try it only if a different prompt set changes that conclusion.
+- Consider staged distillation or training. Weight transfer alone is not a
   quality path.
 
 ## Related MIT implementations
