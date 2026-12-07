@@ -1,7 +1,8 @@
 # PHOTON draft: design notes
 
 Status: draft, milestones M0-M4 complete (forward pass, schedules, KV cache,
-GGUF converter).
+GGUF converter), plus grouped-query attention, partial RoPE and an approximate
+Qwen3.5 hierarchical warm start.
 Paper: *PHOTON: Hierarchical Autoregressive Modeling for Lightspeed and
 Memory-Efficient Language Generation*, Ichikawa et al., ACL 2026,
 pp. 38365-38383, <https://aclanthology.org/2026.acl-long.1778/>.
@@ -24,7 +25,7 @@ In scope for the draft:
 - the recursive consistency loss,
 - HierGen and RecGen generation schedules,
 - shape/causality/consistency tests,
-- a later GGUF import path reusing `../burn-vllm/crates/model-loader`.
+- a GGUF import path using the vendored `crates/model-loader`.
 
 Not in scope yet: large-scale training, tokenizer, serving, quantization,
 multi-query batching, performance tuning.
@@ -263,10 +264,10 @@ stays at the tensor level so the semantics are testable first.
 
 ## 8. GGUF converter
 
-`../burn-vllm/crates/model-loader` is a backend-neutral mmap GGUF v2/v3 loader
-with GGML block-layout validation and f32 dequantization (`Gguf`, `TensorInfo`,
-`TensorSession`). It has no Burn dependency, so `photon-convert` reuses it
-directly (path dependency).
+`crates/model-loader` is a backend-neutral mmap GGUF v2/v3 loader with GGML
+block-layout validation and f32 dequantization (`Gguf`, `TensorInfo`,
+`TensorSession`), vendored from `burn-vllm` under MIT. It has no Burn
+dependency, so `photon-convert` reuses it directly.
 
 Implemented:
 
@@ -296,7 +297,7 @@ Implemented:
 - Real-weight smoke tests with `Qwen3.5-0.8B-Q4_K_M.gguf`: the embedding/head
   only bundle is 1.9 GB (2 imported tensors, 319 skipped); the warm-started
   bundle is 2.3 GB with all 65 PHOTON tensors (283 source tensors skipped) and
-  loads strictly in the burn-vllm `photon-bridge` for a 16-token forward pass.
+  loads strictly in the bundle runner for a 16-token forward pass.
 
 The PHOTON GGUF schema:
 

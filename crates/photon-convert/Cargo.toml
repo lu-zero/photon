@@ -1,6 +1,6 @@
 [package]
 name = "photon-convert"
-description = "Tiny GGUF -> PHOTON bundle converter built on burn-vllm's model-loader"
+description = "Tiny GGUF -> PHOTON bundle converter built on the vendored model-loader"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

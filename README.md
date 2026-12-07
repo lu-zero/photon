@@ -9,21 +9,33 @@ Paper: Ichikawa et al., *PHOTON: Hierarchical Autoregressive Modeling for
 Lightspeed and Memory-Efficient Language Generation*, ACL 2026, pp. 38365-38383,
 <https://aclanthology.org/2026.acl-long.1778/>.
 
+## What is implemented
+
+- exact chunking/index bookkeeping for the hierarchy,
+- the bottom-up context encoder (chunker + causal Transformer),
+- the top-down decoder (converter + bounded local causal decoder),
+- the recursive consistency loss,
+- HierGen and RecGen greedy generation,
+- KV-cached decoding for the top-level encoder and local decoders,
+- named JSON and compact `PHOTONB1` weight bundles,
+- a GGUF converter with PHOTON, LLaMA-family and Qwen3.5 import paths,
+- optional grouped-query attention and partial RoPE,
+- an approximate Qwen3.5 warm start for the hierarchical weights.
+
+The warm start is an initialization, not a trained conversion: it preserves
+the embedding/output head and maps Transformer weights where the shapes allow,
+but PHOTON's hierarchy is not a re-parameterization of a dense decoder. See
+`docs/design.md` for the architecture notes and the measured limits.
+
 ## Layout
 
 ```text
 docs/design.md        architecture notes, decisions and milestones
+crates/model-loader   vendored GGUF/GGML loader (MIT, from burn-vllm)
 crates/photon-core    config, chunking, encoder/decoder, losses, generation, bundles
 crates/photon-cli     tiny demo binary
 crates/photon-convert GGUF -> PHOTON bundle converter
 ```
-
-## Status
-
-Draft, milestone M4: hierarchical forward pass, local causal decoding, the
-recursive consistency loss, both generation schedules, KV-cached decoding of
-the top-level encoder and local decoders, and a GGUF converter built on
-`../burn-vllm/crates/model-loader`.
 
 ## Build and test
 
@@ -31,20 +43,56 @@ The default feature is Burn's pure-Rust `flex` CPU backend, so everything runs
 without a GPU or LLVM:
 
 ```sh
-cargo test
+cargo test --workspace
 cargo run -p photon-cli
 ```
 
 CubeCL runtimes are opt-in: `--features cpu` (CubeCL CPU), `--features cuda`,
-`--features wgpu`. On this host the CubeCL CPU runtime does not link because the
-installed LLVM static libraries lack native-target symbols; `../burn-vllm` is
-unaffected since its default build is CUDA/wgpu. Burn is on the latest
-`0.23.0-pre` line.
+`--features wgpu`.
+
+On aarch64 hosts, Burn's `gemm-f16` dependency needs the `fp16` target feature;
+if your CPU supports it, build with:
+
+```sh
+RUSTFLAGS='-C target-feature=+fp16' cargo test --workspace
+```
+
+## Converter
+
+```sh
+# inventory of a GGUF file
+cargo run -p photon-convert -- inspect model.gguf
+
+# write a PHOTON bundle (JSON or compact binary)
+cargo run -p photon-convert -- convert model.gguf model.photon
+
+# read a bundle back
+cargo run -p photon-convert -- bundle model.photon
+```
+
+PHOTON-architecture GGUFs convert completely. Dense decoder GGUFs (LLaMA-family
+and Qwen3.5) import the embedding and output head; Qwen3.5 additionally gets the
+warm-started hierarchy described above.
 
 ## Roadmap
 
-- ~~M2: greedy HierGen/RecGen schedules and schedule-equivalence tests~~
+- ~~M0: workspace, design notes, config/indexing~~
+- ~~M1: hierarchical forward pass, masks, recursive loss~~
+- ~~M2: HierGen/RecGen schedules and equivalence tests~~
 - ~~M3: KV cache for the top-level encoder and local decoders~~
-- ~~M4: GGUF converter built on `../burn-vllm/crates/model-loader`~~
+- ~~M4: GGUF converter~~
+- training/distillation for a quality-preserving PHOTON model
+- batched and multi-query decoding, performance work
 
-See `docs/design.md` for details.
+## License
+
+This workspace is licensed under either of:
+
+- Apache License, Version 2.0 (`LICENSE-APACHE`)
+- MIT License (`LICENSE-MIT`)
+
+at your option.
+
+`crates/model-loader` is vendored from
+[burn-vllm](https://github.com/theoparis/burn-vllm) under the MIT license; its
+license and provenance are recorded in that directory.

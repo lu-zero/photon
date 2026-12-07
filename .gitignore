@@ -1,2 +1,7 @@
 /target
 Cargo.lock.bak
+
+# large model artifacts
+*.gguf
+*.photon
+*.tokenizer.json
