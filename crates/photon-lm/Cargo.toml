@@ -9,7 +9,7 @@ repository = "https://github.com/lu-zero/photon"
 documentation = "https://docs.rs/photon-lm"
 readme = "README.md"
 keywords = ["photon", "language-model", "hierarchical", "transformer", "burn"]
-categories = ["machine-learning", "science"]
+categories = ["science"]
 
 [dependencies]
 burn-tensor = { workspace = true, features = ["std"] }
