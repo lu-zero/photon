@@ -207,13 +207,13 @@ Workspace layout:
 photon/
 ├── docs/design.md            # this file
 ├── crates/
-│   ├── photon-core/          # config, indexing, model, loss, generation, bundles
+│   ├── photon-lm/          # config, indexing, model, loss, generation, bundles
 │   ├── photon-cli/           # tiny demo binary
 │   └── photon-convert/       # GGUF -> PHOTON bundle converter
 └── Cargo.toml
 ```
 
-`photon-core` modules:
+`photon-lm` modules:
 
 - `config`: validated `PhotonConfig`/`LevelConfig`.
 - `index`: chunk index sets, `M_l`, `Ĉ_l`, divisibility checks.
@@ -280,7 +280,7 @@ Implemented:
   GGUF and writes a `PhotonBundle` (config + dense f32 tensors) as JSON or as
   the compact `PHOTONB1` binary format; `photon-convert bundle <file>` prints
   a bundle summary.
-- `photon_core::bundle` defines the canonical tensor names and the
+- `photon_lm::bundle` defines the canonical tensor names and the
   strict/lenient `Photon::from_bundle` / `apply_bundle` loaders. The binary
   format is a length-prefixed container (magic, config JSON, tensor records),
   not a format prescribed by the paper.
@@ -302,7 +302,7 @@ The PHOTON GGUF schema:
   encoder_layers,decoder_layers,ffn_mult,ffn_width,chunker,rope_theta}`
   (`decoder_d_model`, `kv_heads`, `head_dim`, `rope_dim` and `ffn_width` are
   optional),
-- tensor names from `photon_core::bundle::names` (`token_embd.weight`,
+- tensor names from `photon_lm::bundle::names` (`token_embd.weight`,
   `decoder_token_embd.weight` when needed, `lm_head.*`, `level.{l}.enc.*`,
   `level.{l}.dec.*`).
 

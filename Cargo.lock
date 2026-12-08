@@ -3697,7 +3697,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "burn-tensor",
- "photon-core",
+ "photon-lm",
 ]
 
 [[package]]
@@ -3707,13 +3707,13 @@ dependencies = [
  "anyhow",
  "burn-tensor",
  "model-loader",
- "photon-core",
+ "photon-lm",
  "serde",
  "serde_json",
 ]
 
 [[package]]
-name = "photon-core"
+name = "photon-lm"
 version = "0.1.0"
 dependencies = [
  "burn-tensor",

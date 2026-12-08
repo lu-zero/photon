@@ -7,13 +7,13 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-photon-core = { path = "../photon-core" }
+photon-lm = { path = "../photon-lm" }
 burn-tensor = { workspace = true, features = ["std"] }
 anyhow = { workspace = true }
 
 [features]
 default = ["flex"]
-cpu = ["photon-core/cpu", "burn-tensor/cpu"]
-flex = ["photon-core/flex", "burn-tensor/flex"]
-cuda = ["photon-core/cuda", "burn-tensor/cuda"]
-wgpu = ["photon-core/wgpu", "burn-tensor/cubecl-wgpu"]
+cpu = ["photon-lm/cpu", "burn-tensor/cpu"]
+flex = ["photon-lm/flex", "burn-tensor/flex"]
+cuda = ["photon-lm/cuda", "burn-tensor/cuda"]
+wgpu = ["photon-lm/wgpu", "burn-tensor/cubecl-wgpu"]

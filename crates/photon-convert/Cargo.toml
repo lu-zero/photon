@@ -7,7 +7,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-photon-core = { path = "../photon-core" }
+photon-lm = { path = "../photon-lm" }
 model-loader = { workspace = true }
 anyhow = { workspace = true }
 serde = { workspace = true }
@@ -18,5 +18,5 @@ burn-tensor = { workspace = true, features = ["std", "flex"] }
 
 [features]
 default = ["flex"]
-flex = ["photon-core/flex"]
-cpu = ["photon-core/cpu"]
+flex = ["photon-lm/flex"]
+cpu = ["photon-lm/cpu"]

@@ -32,7 +32,7 @@ docs/experiments.md   incidental experiments and their measurements
 docs/paper-fidelity.md comparison with an independent paper verification
 docs/photon2-review.md review of the IPC-PHOTON cache engine
 crates/model-loader   vendored GGUF/GGML loader (MIT, from burn-vllm)
-crates/photon-core    config, chunking, encoder/decoder, losses, generation, bundles
+crates/photon-lm    config, chunking, encoder/decoder, losses, generation, bundles
 crates/photon-cli     tiny demo binary
 crates/photon-convert GGUF -> PHOTON bundle converter
 ```

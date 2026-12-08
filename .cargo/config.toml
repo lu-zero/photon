@@ -1,0 +1,4 @@
+# Burn's `flex` backend pulls `gemm-f16`, whose aarch64 NEON assembly assumes
+# the `fp16` target feature is enabled globally.
+[target.'cfg(target_arch = "aarch64")']
+rustflags = ["-C", "target-feature=+fp16"]

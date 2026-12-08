@@ -2,7 +2,7 @@
 //!
 //! The PHOTON GGUF schema is defined in [`schema`]: `general.architecture` is
 //! `"photon"`, the model configuration lives in `photon.*` metadata, and every
-//! tensor uses the canonical names from `photon_core::bundle::names`.
+//! tensor uses the canonical names from `photon_lm::bundle::names`.
 //!
 //! The converter is read-only and produces a [`PhotonBundle`]: a config plus
 //! dense `f32` tensors. Bundles can be written as JSON or as the compact
@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 
 use anyhow::{Context, bail, ensure};
 use model_loader::{Gguf, Value};
-use photon_core::{
+use photon_lm::{
     LevelConfig, PhotonConfig,
     bundle::{PhotonBundle, TensorEntry, names},
     config::ChunkerKind,
@@ -1108,7 +1108,7 @@ pub fn bundle_summary(bundle: &PhotonBundle) -> String {
 mod tests {
     use super::*;
     use burn_tensor::Device;
-    use photon_core::{Photon, bundle::names};
+    use photon_lm::{Photon, bundle::names};
 
     // --- minimal GGUF v3 writer for fixtures -----------------------------
 

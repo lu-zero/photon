@@ -19,14 +19,14 @@ not need it just to build.
 ```text
 docs/design.md        architecture notes, decisions and open questions
 crates/model-loader   vendored GGUF/GGML loader (MIT, from burn-vllm)
-crates/photon-core    model, layers, losses, schedules, generation, bundles
+crates/photon-lm    model, layers, losses, schedules, generation, bundles
 crates/photon-cli     tiny demo binary
 crates/photon-convert GGUF -> PHOTON bundle converter
 ```
 
 ## How the crates fit together
 
-`photon-core` is the reference model. `config` validates the hierarchy;
+`photon-lm` is the reference model. `config` validates the hierarchy;
 `index` owns chunk sets and cumulative compression; `attention`, `block`,
 `encoder` and `decoder` implement the Transformer pieces; `model` assembles the
 forward pass; `loss` has token cross-entropy and the recursive cosine term;
@@ -85,7 +85,7 @@ The tokenizer export is written next to the bundle as
 `<output>.tokenizer.json`.
 
 If you change the bundle schema or the binary layout, update
-`photon-core/src/bundle.rs`, the round-trip tests, the converter tests and
+`photon-lm/src/bundle.rs`, the round-trip tests, the converter tests and
 `docs/design.md` together. Old bundles are not guaranteed to survive a format
 change, but the `PHOTONB1` magic and version behavior must stay explicit.
 

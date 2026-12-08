@@ -1,10 +1,15 @@
 [package]
-name = "photon-core"
+name = "photon-lm"
 description = "Reference implementation of the PHOTON hierarchical autoregressive language model"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository = "https://github.com/lu-zero/photon"
+documentation = "https://docs.rs/photon-lm"
+readme = "README.md"
+keywords = ["photon", "language-model", "hierarchical", "transformer", "burn"]
+categories = ["machine-learning", "science"]
 
 [dependencies]
 burn-tensor = { workspace = true, features = ["std"] }

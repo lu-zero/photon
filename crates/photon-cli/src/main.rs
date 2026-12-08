@@ -1,4 +1,4 @@
-use photon_core::{LevelConfig, PhotonConfig};
+use photon_lm::{LevelConfig, PhotonConfig};
 
 fn main() -> anyhow::Result<()> {
     let config = PhotonConfig::tiny();

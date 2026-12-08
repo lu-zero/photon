@@ -1,7 +1,7 @@
 [workspace]
 members = [
     "crates/model-loader",
-    "crates/photon-core",
+    "crates/photon-lm",
     "crates/photon-cli",
     "crates/photon-convert",
 ]
