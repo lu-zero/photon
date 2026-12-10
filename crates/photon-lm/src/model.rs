@@ -152,29 +152,30 @@ impl Photon {
         }
 
         let levels = self.config.levels();
-        let mut x_hat = encoder_states[levels].clone();
-        let mut reconstructions = vec![None; levels];
+        let mut prev = encoder_states[levels].clone();
+        let mut reconstructions = Vec::with_capacity(levels);
         for l in (1..=levels).rev() {
             let units = hierarchy.units(l);
             let source = if oracle_prefix {
                 encoder_states[l].clone()
             } else {
-                x_hat.clone()
+                prev
             };
-            let prev = shift_right(source, &self.start_latents[l - 1], units);
+            let prev_shifted = shift_right(source, &self.start_latents[l - 1], units);
             let target = if l == 1 {
                 decoder_x0.clone()
             } else {
                 encoder_states[l - 1].clone()
             };
-            x_hat = self.decoder[l - 1].forward_teacher(prev, target);
-            reconstructions[l - 1] = Some(x_hat.clone());
+            prev = self.decoder[l - 1].forward_teacher(prev_shifted, target);
+            reconstructions.push(prev.clone());
         }
+        reconstructions.reverse();
 
-        let reconstruction_logits = self.lm_head.forward(x_hat);
+        let reconstruction_logits = self.lm_head.forward(prev);
         PhotonOutput {
             reconstruction_logits,
-            reconstructions: reconstructions.into_iter().map(Option::unwrap).collect(),
+            reconstructions,
             encoder_states,
             hierarchy,
         }
