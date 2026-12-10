@@ -40,16 +40,12 @@ fn main() -> Result<()> {
                 conversion.imported.len(),
                 conversion.skipped.len()
             );
-            if conversion.is_partial() {
-                if conversion.complete {
-                    println!(
-                        "note: partial source import; PHOTON bundle is complete with warm-started hierarchical weights"
-                    );
-                } else {
-                    println!(
-                        "note: partial import; unmapped PHOTON weights stay randomly initialized"
-                    );
-                }
+            if !conversion.complete {
+                println!("note: partial import; unmapped PHOTON weights stay randomly initialized");
+            } else if conversion.is_partial() {
+                println!(
+                    "note: partial source import; PHOTON bundle is complete with warm-started hierarchical weights"
+                );
             }
             Ok(())
         }

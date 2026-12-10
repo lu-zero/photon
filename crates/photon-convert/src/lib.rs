@@ -8,7 +8,7 @@
 //! dense `f32` tensors. Bundles can be written as JSON or as the compact
 //! `PHOTONB1` binary format, and tokenizer metadata is exported alongside them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, bail, ensure};
 use model_loader::{Gguf, Value};
@@ -258,11 +258,14 @@ pub struct TokenizerExport {
 pub struct Conversion {
     /// Converted configuration and tensors.
     pub bundle: PhotonBundle,
-    /// Tensor names imported from the source.
+    /// Canonical bundle names populated from the source. A tied head is derived
+    /// from the embedding, so these are not always source tensor names.
     pub imported: Vec<String>,
     /// Source tensors with no PHOTON counterpart.
     pub skipped: Vec<String>,
-    /// Whether every PHOTON tensor is present in the bundle.
+    /// Whether the bundle is schema-complete for `config`: every PHOTON tensor
+    /// is present. Dense overlays set this to false; a PHOTON import trusts its
+    /// source.
     pub complete: bool,
     /// Exported tokenizer, when the source carries one.
     pub tokenizer: Option<TokenizerExport>,
@@ -335,7 +338,7 @@ fn qwen35_conversion(gguf: &Gguf) -> anyhow::Result<Conversion> {
 fn dense_conversion(gguf: &Gguf, config: PhotonConfig, arch: &str) -> anyhow::Result<Conversion> {
     let mut tensors = BTreeMap::new();
     let mut imported = Vec::new();
-    let mut consumed = Vec::new();
+    let mut consumed = BTreeSet::new();
 
     if let Some(info) = gguf.tensors.get(names::TOKEN_EMBED) {
         let entry = tensor_entry(gguf, info)?;
@@ -348,7 +351,7 @@ fn dense_conversion(gguf: &Gguf, config: PhotonConfig, arch: &str) -> anyhow::Re
         );
         tensors.insert(names::TOKEN_EMBED.to_string(), entry);
         imported.push(names::TOKEN_EMBED.to_string());
-        consumed.push(names::TOKEN_EMBED);
+        consumed.insert(names::TOKEN_EMBED.to_string());
     }
 
     let output = gguf
@@ -358,7 +361,7 @@ fn dense_conversion(gguf: &Gguf, config: PhotonConfig, arch: &str) -> anyhow::Re
         .transpose()?;
     let head = match output {
         Some(entry) => {
-            consumed.push("output.weight");
+            consumed.insert("output.weight".to_string());
             transpose_2d(&entry)?
         }
         None => {
@@ -378,12 +381,13 @@ fn dense_conversion(gguf: &Gguf, config: PhotonConfig, arch: &str) -> anyhow::Re
     tensors.insert(names::LM_HEAD_WEIGHT.to_string(), head);
     imported.push(names::LM_HEAD_WEIGHT.to_string());
 
-    let skipped = gguf
+    let mut skipped: Vec<String> = gguf
         .tensors
         .keys()
-        .filter(|name| !consumed.contains(&name.as_str()))
+        .filter(|name| !consumed.contains(*name))
         .cloned()
         .collect();
+    skipped.sort_unstable();
     Ok(Conversion {
         bundle: PhotonBundle { config, tensors },
         imported,
@@ -608,7 +612,7 @@ fn qwen35_warm_conversion(
     }
 
     let mut tensors = BTreeMap::new();
-    let mut consumed = Vec::new();
+    let mut consumed = BTreeSet::new();
 
     let embed = source_tensor(gguf, names::TOKEN_EMBED)?;
     ensure!(
@@ -625,7 +629,7 @@ fn qwen35_warm_conversion(
         zeros_entry(vec![config.vocab]),
     );
     tensors.insert(names::TOKEN_EMBED.to_string(), embed);
-    consumed.push(names::TOKEN_EMBED.to_string());
+    consumed.insert(names::TOKEN_EMBED.to_string());
 
     // Early layers feed the bottom-up encoder; later layers feed the top-down
     // decoder, starting at the coarsest level.
@@ -721,12 +725,13 @@ fn qwen35_warm_conversion(
     }
 
     let imported = tensors.keys().cloned().collect();
-    let skipped = gguf
+    let mut skipped: Vec<String> = gguf
         .tensors
         .keys()
-        .filter(|name| !consumed.contains(name))
+        .filter(|name| !consumed.contains(*name))
         .cloned()
         .collect();
+    skipped.sort_unstable();
     Ok(Conversion {
         bundle: PhotonBundle { config, tensors },
         imported,
@@ -749,7 +754,7 @@ fn map_qwen_block(
     qk_norm: bool,
     attn_gate: bool,
     tensors: &mut BTreeMap<String, TensorEntry>,
-    consumed: &mut Vec<String>,
+    consumed: &mut BTreeSet<String>,
 ) -> anyhow::Result<()> {
     ensure!(
         q_heads > 0 && kv_heads > 0 && q_heads.is_multiple_of(kv_heads),
@@ -759,7 +764,7 @@ fn map_qwen_block(
     let kv_dim = kv_heads * head_dim;
     let mut source = |suffix: &str| {
         let name = format!("blk.{layer}.{suffix}");
-        consumed.push(name.clone());
+        consumed.insert(name.clone());
         source_tensor(gguf, &name)
     };
 
@@ -1357,6 +1362,8 @@ mod tests {
         b.tensor_f32("token_embd.weight", &[5, 4], &embed);
         b.tensor_f32("output.weight", &[5, 4], &output);
         b.tensor_f32("blk.0.attn_q.weight", &[4, 4], &[0.0; 16]);
+        b.tensor_f32("zzz.unused.weight", &[1], &[0.0]);
+        b.tensor_f32("aaa.unused.weight", &[1], &[0.0]);
 
         let gguf = Gguf::from_bytes(b.build()).unwrap();
         let conversion = convert_gguf(&gguf).unwrap();
@@ -1365,7 +1372,14 @@ mod tests {
         assert_eq!(conversion.bundle.config.levels(), 2);
         assert_eq!(conversion.bundle.config.max_seq_len, 32);
         assert_eq!(conversion.bundle.tensors.len(), 2);
-        assert_eq!(conversion.skipped, vec!["blk.0.attn_q.weight"]);
+        assert_eq!(
+            conversion.skipped,
+            vec![
+                "aaa.unused.weight",
+                "blk.0.attn_q.weight",
+                "zzz.unused.weight"
+            ]
+        );
 
         let emb = conversion.bundle.tensors.get(names::TOKEN_EMBED).unwrap();
         assert_eq!(emb.shape, [5, 4]);
