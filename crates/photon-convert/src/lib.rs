@@ -597,15 +597,58 @@ fn identity_entry(dim: usize) -> TensorEntry {
 /// converter and output projection have no source counterpart and get
 /// structured averaging/copy initializers. This is an initialization, not a
 /// trained PHOTON checkpoint.
+/// Which half of the hierarchy a block belongs to.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Side {
+    Enc,
+    Dec,
+}
+
+/// Source layer for every PHOTON block. Encoder levels are assigned bottom-up,
+/// then decoder levels top-down; source layers are reused when exhausted.
+fn assign_source_layers(
+    config: &PhotonConfig,
+    layers: &[usize],
+) -> BTreeMap<(usize, Side, usize), usize> {
+    assert!(
+        !layers.is_empty(),
+        "warm start needs a full-attention layer"
+    );
+    let mut plan = BTreeMap::new();
+    let mut slot = 0;
+    for l in 1..=config.levels() {
+        for b in 0..config.levels[l - 1].encoder_layers {
+            plan.insert((l, Side::Enc, b), layers[slot % layers.len()]);
+            slot += 1;
+        }
+    }
+    for l in (1..=config.levels()).rev() {
+        for b in 0..config.levels[l - 1].decoder_layers {
+            plan.insert((l, Side::Dec, b), layers[slot % layers.len()]);
+            slot += 1;
+        }
+    }
+    plan
+}
+
 fn qwen35_warm_conversion(
     gguf: &Gguf,
     mut config: PhotonConfig,
     layers: &[usize],
 ) -> anyhow::Result<Conversion> {
-    let has_qk_norm = layers.iter().any(|l| {
-        gguf.tensors
-            .contains_key(&format!("blk.{l}.attn_q_norm.weight"))
-    });
+    let with_qk_norm = layers
+        .iter()
+        .filter(|l| {
+            gguf.tensors
+                .contains_key(&format!("blk.{l}.attn_q_norm.weight"))
+        })
+        .count();
+    ensure!(
+        with_qk_norm == 0 || with_qk_norm == layers.len(),
+        "qwen35: attn_q_norm on {with_qk_norm} of {} full-attention layers",
+        layers.len()
+    );
+    let has_qk_norm = with_qk_norm == layers.len();
     for level in &mut config.levels {
         level.qk_norm = has_qk_norm;
         level.attn_gate = true;
@@ -633,20 +676,7 @@ fn qwen35_warm_conversion(
 
     // Early layers feed the bottom-up encoder; later layers feed the top-down
     // decoder, starting at the coarsest level.
-    let mut block_layers = BTreeMap::new();
-    let mut slot = 0usize;
-    for l in 1..=config.levels() {
-        for b in 0..config.levels[l - 1].encoder_layers {
-            block_layers.insert((l, "enc", b), layers[slot % layers.len()]);
-            slot += 1;
-        }
-    }
-    for l in (1..=config.levels()).rev() {
-        for b in 0..config.levels[l - 1].decoder_layers {
-            block_layers.insert((l, "dec", b), layers[slot % layers.len()]);
-            slot += 1;
-        }
-    }
+    let plan = assign_source_layers(&config, layers);
 
     for l in 1..=config.levels() {
         let cfg = config.levels[l - 1].clone();
@@ -676,7 +706,7 @@ fn qwen35_warm_conversion(
         }
 
         for b in 0..cfg.encoder_layers {
-            let layer = block_layers[&(l, "enc", b)];
+            let layer = plan[&(l, Side::Enc, b)];
             map_qwen_block(
                 gguf,
                 layer,
@@ -703,13 +733,13 @@ fn qwen35_warm_conversion(
         );
 
         for b in 0..cfg.decoder_layers {
-            let layer = block_layers[&(l, "dec", b)];
+            let layer = plan[&(l, Side::Dec, b)];
             map_qwen_block(
                 gguf,
                 layer,
                 &names::block(l, "dec", b),
                 prev,
-                cfg.ffn_mult * prev,
+                cfg.decoder_ffn_hidden(prev),
                 cfg.heads,
                 cfg.kv_heads(),
                 cfg.head_dim_for(prev),
@@ -799,6 +829,13 @@ fn map_qwen_block(
         .max(1);
     let src_head_dim = k.shape[0] / src_kv_heads;
     ensure!(src_head_dim > 0, "cannot infer the source head width");
+    if let Ok(heads) = gguf.meta_usize("qwen35.attention.head_count") {
+        ensure!(
+            q.shape[0] == 2 * heads * src_head_dim,
+            "qwen35: attn_q rows ({}) are not interleaved q/gate for {heads} heads of {src_head_dim}",
+            q.shape[0]
+        );
+    }
     let src_heads = q.shape[0] / (2 * src_head_dim);
     ensure!(src_heads > 0, "cannot infer the source head count");
 
@@ -1436,6 +1473,56 @@ mod tests {
                 assert_eq!(head.data[r * 5 + c], embed[c * 4 + r]);
             }
         }
+    }
+
+    #[test]
+    fn source_layer_plan_wraps_encoder_first_then_decoder_top_down() {
+        let mut config = PhotonConfig::tiny();
+        for level in &mut config.levels {
+            level.encoder_layers = 1;
+            level.decoder_layers = 1;
+        }
+        let plan = assign_source_layers(&config, &[10, 11, 12]);
+        assert_eq!(plan[&(1, Side::Enc, 0)], 10);
+        assert_eq!(plan[&(2, Side::Enc, 0)], 11);
+        assert_eq!(plan[&(2, Side::Dec, 0)], 12);
+        assert_eq!(plan[&(1, Side::Dec, 0)], 10);
+    }
+
+    #[test]
+    fn qwen35_mixed_qk_norm_is_rejected() {
+        let mut b = GgufBuilder::new();
+        b.meta_str("general.architecture", "qwen35");
+        b.meta_u32("qwen35.embedding_length", 4);
+        b.meta_u32("qwen35.attention.head_count", 2);
+        b.meta_u32("qwen35.attention.head_count_kv", 1);
+        b.meta_u32("qwen35.attention.key_length", 2);
+        b.meta_u32("qwen35.rope.dimension_count", 2);
+        b.meta_u32("qwen35.block_count", 2);
+        b.meta_u32("qwen35.context_length", 32);
+        b.meta_f32("qwen35.rope.freq_base", 10_000.0);
+        b.meta_f32("qwen35.attention.layer_norm_rms_epsilon", 1e-6);
+
+        b.tensor_f32("token_embd.weight", &[5, 4], &[0.0; 20]);
+        for layer in 0..2 {
+            b.tensor_f32(&format!("blk.{layer}.attn_q.weight"), &[8, 4], &[0.0; 32]);
+            b.tensor_f32(&format!("blk.{layer}.attn_k.weight"), &[2, 4], &[0.0; 8]);
+            b.tensor_f32(&format!("blk.{layer}.attn_v.weight"), &[2, 4], &[0.0; 8]);
+            b.tensor_f32(
+                &format!("blk.{layer}.attn_output.weight"),
+                &[4, 4],
+                &[0.0; 16],
+            );
+        }
+        b.tensor_f32("blk.0.attn_q_norm.weight", &[2], &[1.0; 2]);
+        b.tensor_f32("blk.0.attn_k_norm.weight", &[2], &[1.0; 2]);
+
+        let gguf = Gguf::from_bytes(b.build()).unwrap();
+        let err = convert_gguf(&gguf).unwrap_err().to_string();
+        assert!(
+            err.contains("attn_q_norm on 1 of 2 full-attention layers"),
+            "{err}"
+        );
     }
 
     #[test]
