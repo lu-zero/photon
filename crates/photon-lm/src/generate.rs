@@ -166,10 +166,28 @@ struct PhotonPath<'a> {
     model: &'a Photon,
     /// Prompt tokens, needed by HierGen's bottom-up re-encoding.
     prompt: Vec<i32>,
-    /// Last level-`l` latent, index `l-1` (converter conditioning).
+    /// Last level-`l` latent, index `l-1` (converter conditioning). Provenance is
+    /// mode-dependent: encoder-side after a bottom-up re-encode, decoder-side
+    /// after a top-down step.
     prev_latents: Vec<Tensor<1>>,
     /// KV cache of the top-level context encoder.
     top_cache: crate::encoder::EncoderCache,
+}
+
+/// Last latent of each level, indexed `l-1`.
+///
+/// Provenance is mode-dependent: encoder-side after a bottom-up re-encode,
+/// decoder-side after a top-down step.
+fn last_latents(states: &[Tensor<2>], levels: usize) -> Vec<Tensor<1>> {
+    (1..=levels)
+        .map(|l| {
+            let units = states[l].dims()[0];
+            states[l]
+                .clone()
+                .narrow(0, units - 1, 1)
+                .squeeze_dim::<1>(0)
+        })
+        .collect()
 }
 
 impl<'a> PhotonPath<'a> {
@@ -180,15 +198,7 @@ impl<'a> PhotonPath<'a> {
         top_inputs: Tensor<2>,
     ) -> Self {
         let levels = model.config.levels();
-        let prev_latents = (1..=levels)
-            .map(|l| {
-                let units = encoder_states[l].dims()[0];
-                encoder_states[l]
-                    .clone()
-                    .narrow(0, units - 1, 1)
-                    .squeeze_dim::<1>(0)
-            })
-            .collect();
+        let prev_latents = last_latents(encoder_states, levels);
         let mut top_cache = model.encoder[levels - 1].new_cache();
         let top_rows = top_inputs.dims()[0];
         let _ = model.encoder[levels - 1].encode_summaries_cached(top_inputs, &mut top_cache);
@@ -202,10 +212,10 @@ impl<'a> PhotonPath<'a> {
     }
 
     /// Expand `[M_l, D_l]` latents into `[M_l * C_l, D_{l-1}]` states.
-    fn decode_level(&mut self, l: usize, inputs: Tensor<2>, tokens: &mut Vec<i32>) -> Tensor<2> {
+    fn decode_level(&mut self, l: usize, inputs: Tensor<2>) -> Vec<Tensor<1>> {
         let cfg = &self.model.config.levels[l - 1];
         let units = inputs.dims()[0];
-        let mut produced: Vec<Tensor<1>> = Vec::new();
+        let mut produced = Vec::with_capacity(units * cfg.chunk_len);
         for g in 0..units {
             let prev = if g == 0 {
                 self.prev_latents[l - 1].clone()
@@ -218,42 +228,45 @@ impl<'a> PhotonPath<'a> {
                 .squeeze_dim::<2>(0);
             let local = &self.model.decoder[l - 1].local;
             let mut cache = local.start(&prefix);
-            let mut state = cache.last.clone();
             for j in 0..cfg.chunk_len {
-                if j > 0 {
-                    state = local.step_cached(&mut cache, state);
+                produced.push(cache.last.clone());
+                if j + 1 < cfg.chunk_len {
+                    let input = cache.last.clone();
+                    local.step_cached(&mut cache, input);
                 }
-                if l == 1 {
-                    let logits = self
-                        .model
-                        .lm_head
-                        .forward(state.clone().unsqueeze_dim::<2>(0));
-                    let token = logits.argmax(1).squeeze_dim::<1>(1);
-                    tokens.push(token.into_scalar::<i32>());
-                }
-                produced.push(state.clone());
             }
         }
         self.prev_latents[l - 1] = inputs.narrow(0, units - 1, 1).squeeze_dim::<1>(0);
-        Tensor::stack(produced, 0)
+        produced
+    }
+
+    /// Sample one token per final-level state. Keep these as per-state `lm_head`
+    /// calls: batching changes the floating-point reduction order.
+    fn sample_tokens(&self, states: &[Tensor<1>]) -> Vec<i32> {
+        states
+            .iter()
+            .map(|state| {
+                let logits = self
+                    .model
+                    .lm_head
+                    .forward(state.clone().unsqueeze_dim::<2>(0));
+                logits.argmax(1).squeeze_dim::<1>(1).into_scalar::<i32>()
+            })
+            .collect()
     }
 }
 
 impl ScheduleModel for PhotonPath<'_> {
     fn decode_meta_context(&mut self, top_state: &Tensor<2>) -> MetaContext {
         let levels = self.model.config.levels();
-        let mut latents = top_state.clone();
-        let mut tokens = Vec::new();
-        let mut bottleneck = None;
-        for l in (1..=levels).rev() {
-            latents = self.decode_level(l, latents, &mut tokens);
-            if l == levels {
-                bottleneck = Some(latents.clone());
-            }
+        let mut states = self.decode_level(levels, top_state.clone());
+        let bottleneck = Tensor::stack(states.clone(), 0);
+        for l in (1..levels).rev() {
+            states = self.decode_level(l, Tensor::stack(states, 0));
         }
         MetaContext {
-            tokens,
-            bottleneck: bottleneck.expect("at least one level"),
+            tokens: self.sample_tokens(&states),
+            bottleneck,
         }
     }
 
@@ -269,13 +282,7 @@ impl ScheduleModel for PhotonPath<'_> {
             all.as_slice(),
             &self.model.device,
         ));
-        for l in 1..=levels {
-            let units = out.encoder_states[l].dims()[0];
-            self.prev_latents[l - 1] = out.encoder_states[l]
-                .clone()
-                .narrow(0, units - 1, 1)
-                .squeeze_dim::<1>(0);
-        }
+        self.prev_latents = last_latents(&out.encoder_states, levels);
         let top = &self.model.config.levels[levels - 1];
         self.model.encoder[levels - 1].chunker.forward(
             out.encoder_states[levels - 1].clone(),
