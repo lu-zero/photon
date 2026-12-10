@@ -79,11 +79,14 @@ pub struct MetaContext {
 pub trait ScheduleModel {
     /// Decode one meta-context conditioned on the last top-level state `[1, D_L]`.
     fn decode_meta_context(&mut self, top_state: &Tensor<2>) -> MetaContext;
-    /// Bottom-up top-level inputs `A^(L)` for all tokens produced so far.
+    /// Bottom-up top-level inputs `A^(L)` for all tokens produced so far: one row
+    /// per meta-context. Also refreshes the per-level latents.
     fn reencode_top_inputs(&mut self, tokens: &[i32]) -> Tensor<2>;
-    /// Re-encode a full top-level input stream; returns its last state `[1, D_L]`.
+    /// Re-encode a full top-level input stream, replacing the top cache;
+    /// returns its last state `[1, D_L]`.
     fn top_reset(&mut self, top_inputs: Tensor<2>) -> Tensor<2>;
-    /// Advance the top-level stream by one summary; returns the new state `[1, D_L]`.
+    /// Append exactly one summary to the top-level stream; returns the new
+    /// state `[1, D_L]`.
     fn top_advance(&mut self, summary: Tensor<2>) -> Tensor<2>;
     /// Summarize a decoder bottleneck into one top-level input.
     fn summarize_bottleneck(&mut self, bottleneck: Tensor<2>) -> Tensor<2>;
@@ -100,41 +103,61 @@ pub struct ScheduleOutcome {
     pub top_state: Tensor<2>,
 }
 
+/// Top-level stream: `inputs` are exactly the rows encoded in the top cache and
+/// `state` is the last encoded row. They only move together.
+struct TopStream {
+    inputs: Tensor<2>,
+    state: Tensor<2>,
+}
+
+impl TopStream {
+    fn reset<M: ScheduleModel>(&mut self, model: &mut M, tokens: &[i32]) {
+        self.inputs = model.reencode_top_inputs(tokens);
+        self.state = model.top_reset(self.inputs.clone());
+    }
+
+    /// Append exactly one top-level input and its encoded state.
+    fn append<M: ScheduleModel>(&mut self, model: &mut M, summary: Tensor<2>) {
+        debug_assert_eq!(summary.dims()[0], 1, "one meta-context is one top input");
+        self.inputs = Tensor::cat(vec![self.inputs.clone(), summary.clone()], 0);
+        self.state = model.top_advance(summary);
+    }
+}
+
 /// Drive `steps` meta-context steps with the given schedule.
 pub fn run_schedule<M: ScheduleModel>(
     model: &mut M,
     mode: GenerationMode,
-    mut top_inputs: Tensor<2>,
-    mut top_state: Tensor<2>,
+    top_inputs: Tensor<2>,
+    top_state: Tensor<2>,
     steps: usize,
 ) -> ScheduleOutcome {
+    let mut top = TopStream {
+        inputs: top_inputs,
+        state: top_state,
+    };
     let mut tokens = Vec::new();
     for _ in 0..steps {
-        let ctx = model.decode_meta_context(&top_state);
+        let ctx = model.decode_meta_context(&top.state);
         tokens.extend(ctx.tokens);
         match mode {
-            GenerationMode::Hierarchical => {
-                top_inputs = model.reencode_top_inputs(&tokens);
-                top_state = model.top_reset(top_inputs.clone());
-            }
+            GenerationMode::Hierarchical => top.reset(model, &tokens),
             GenerationMode::HierarchicalAppend => {
                 let all = model.reencode_top_inputs(&tokens);
                 let rows = all.dims()[0];
                 let last = all.narrow(0, rows - 1, 1);
-                top_inputs = Tensor::cat(vec![top_inputs, last.clone()], 0);
-                top_state = model.top_advance(last);
+                top.append(model, last);
             }
             GenerationMode::Recursive => {
                 let summary = model.summarize_bottleneck(ctx.bottleneck);
-                top_inputs = Tensor::cat(vec![top_inputs, summary.clone()], 0);
-                top_state = model.top_advance(summary);
+                top.append(model, summary);
             }
         }
     }
     ScheduleOutcome {
         tokens,
-        top_inputs,
-        top_state,
+        top_inputs: top.inputs,
+        top_state: top.state,
     }
 }
 
@@ -167,7 +190,9 @@ impl<'a> PhotonPath<'a> {
             })
             .collect();
         let mut top_cache = model.encoder[levels - 1].new_cache();
+        let top_rows = top_inputs.dims()[0];
         let _ = model.encoder[levels - 1].encode_summaries_cached(top_inputs, &mut top_cache);
+        debug_assert_eq!(top_cache.offset(), top_rows);
         Self {
             model,
             prompt,
@@ -262,15 +287,22 @@ impl ScheduleModel for PhotonPath<'_> {
     fn top_reset(&mut self, top_inputs: Tensor<2>) -> Tensor<2> {
         let levels = self.model.config.levels();
         self.top_cache = self.model.encoder[levels - 1].new_cache();
+        let rows = top_inputs.dims()[0];
         let states =
             self.model.encoder[levels - 1].encode_summaries_cached(top_inputs, &mut self.top_cache);
+        debug_assert_eq!(self.top_cache.offset(), rows);
         let last = states.dims()[0] - 1;
         states.narrow(0, last, 1)
     }
 
     fn top_advance(&mut self, summary: Tensor<2>) -> Tensor<2> {
+        debug_assert_eq!(summary.dims()[0], 1);
         let levels = self.model.config.levels();
-        self.model.encoder[levels - 1].encode_summaries_cached(summary, &mut self.top_cache)
+        let before = self.top_cache.offset();
+        let states =
+            self.model.encoder[levels - 1].encode_summaries_cached(summary, &mut self.top_cache);
+        debug_assert_eq!(self.top_cache.offset(), before + 1);
+        states
     }
 
     fn summarize_bottleneck(&mut self, bottleneck: Tensor<2>) -> Tensor<2> {
