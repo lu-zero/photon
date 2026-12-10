@@ -28,8 +28,7 @@ pub fn causal_mask_offset(seq: usize, total: usize, offset: usize, device: &Devi
 /// Key/value cache for one attention layer, `[heads, seq, head_dim]`.
 #[derive(Debug, Clone, Default)]
 pub struct KvCache {
-    keys: Option<Tensor<3>>,
-    values: Option<Tensor<3>>,
+    entries: Option<(Tensor<3>, Tensor<3>)>,
 }
 
 impl KvCache {
@@ -40,7 +39,10 @@ impl KvCache {
 
     /// Number of cached positions.
     pub fn len(&self) -> usize {
-        self.keys.as_ref().map(|k| k.dims()[1]).unwrap_or(0)
+        self.entries
+            .as_ref()
+            .map(|(keys, _)| keys.dims()[1])
+            .unwrap_or(0)
     }
 
     /// Whether the cache is empty.
@@ -54,22 +56,21 @@ impl KvCache {
     }
 
     fn append(&mut self, keys: Tensor<3>, values: Tensor<3>) {
-        self.keys = Some(match self.keys.take() {
-            Some(old) => Tensor::cat(vec![old, keys], 1),
-            None => keys,
-        });
-        self.values = Some(match self.values.take() {
-            Some(old) => Tensor::cat(vec![old, values], 1),
-            None => values,
+        self.entries = Some(match self.entries.take() {
+            Some((old_keys, old_values)) => (
+                Tensor::cat(vec![old_keys, keys], 1),
+                Tensor::cat(vec![old_values, values], 1),
+            ),
+            None => (keys, values),
         });
     }
 
     fn keys(&self) -> &Tensor<3> {
-        self.keys.as_ref().expect("cache is empty")
+        &self.entries.as_ref().expect("cache is empty").0
     }
 
     fn values(&self) -> &Tensor<3> {
-        self.values.as_ref().expect("cache is empty")
+        &self.entries.as_ref().expect("cache is empty").1
     }
 }
 
@@ -288,6 +289,29 @@ mod tests {
         assert_eq!(mask[8], MASK_VALUE);
         assert_eq!(mask[3 * 4 + 2], 0.0); // same chunk, past
         assert_eq!(mask[2 * 4 + 3], MASK_VALUE); // same chunk, future
+    }
+
+    #[test]
+    fn kv_cache_keeps_keys_and_values_in_sync() {
+        let device = crate::test_device();
+        let mut cache = KvCache::new();
+        assert!(cache.is_empty());
+
+        cache.append(
+            Tensor::<3>::ones([2, 3, 4], &device),
+            Tensor::<3>::zeros([2, 3, 4], &device),
+        );
+        assert_eq!(cache.len(), 3);
+
+        cache.append(
+            Tensor::<3>::ones([2, 2, 4], &device),
+            Tensor::<3>::zeros([2, 2, 4], &device),
+        );
+        assert_eq!(cache.len(), 5);
+        assert_eq!(cache.keys().dims(), cache.values().dims());
+
+        cache.clear();
+        assert!(cache.is_empty());
     }
 
     #[test]
