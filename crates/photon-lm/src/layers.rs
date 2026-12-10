@@ -138,6 +138,12 @@ impl RotaryEmbedding {
     pub fn apply(&self, x: Tensor<3>, offset: usize) -> Tensor<3> {
         let [heads, seq, head_dim] = x.dims();
         assert_eq!(head_dim, self.head_dim, "RoPE head_dim mismatch");
+        assert!(
+            offset + seq <= self.cos.dims()[0],
+            "RoPE positions {offset}..{} exceed the {}-position table",
+            offset + seq,
+            self.cos.dims()[0]
+        );
         if self.rotary_dim == head_dim {
             return self.rotate(x, offset, heads, seq);
         }

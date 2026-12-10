@@ -138,6 +138,7 @@ impl EncoderLevel {
         cache: &mut EncoderCache,
     ) -> Tensor<2> {
         let seq = summaries.dims()[0];
+        debug_assert!(cache.caches.iter().all(|c| c.len() == cache.offset));
         let out = run_blocks_cached(
             &self.blocks,
             summaries,
@@ -146,6 +147,7 @@ impl EncoderLevel {
             &mut cache.caches,
         );
         cache.offset += seq;
+        debug_assert!(cache.caches.iter().all(|c| c.len() == cache.offset));
         out
     }
 }

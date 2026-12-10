@@ -170,7 +170,17 @@ impl LocalContextDecoder {
     }
 
     /// Feed one state and return the prediction for the following state.
+    ///
+    /// `cache.last` is overwritten with each prediction; the cache is not tied
+    /// to the decoder that created it beyond its shapes.
     pub fn step_cached(&self, cache: &mut LocalDecoderCache, input: Tensor<1>) -> Tensor<1> {
+        assert!(
+            cache.offset < self.rank + self.chunk_len,
+            "chunk is already complete: {} decoded states for R={} C={}",
+            cache.offset.saturating_sub(self.rank),
+            self.rank,
+            self.chunk_len
+        );
         let offset = cache.offset;
         let out = run_blocks_cached(
             &self.blocks,
@@ -180,6 +190,7 @@ impl LocalContextDecoder {
             &mut cache.caches,
         );
         cache.offset += 1;
+        debug_assert!(cache.caches.iter().all(|c| c.len() == cache.offset));
         let last = self.out_proj.forward(out).squeeze_dim::<1>(0);
         cache.last = last.clone();
         last
@@ -275,6 +286,20 @@ mod tests {
             // Teacher forcing feeds the ground-truth prefix, not the prediction.
             decoded.push(targets.clone().narrow(0, j, 1).squeeze_dim::<1>(0));
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "chunk is already complete")]
+    fn step_cached_rejects_a_completed_chunk() {
+        let device = crate::test_device();
+        let cfg = level(8, 2, 3);
+        let dec = LocalContextDecoder::new(&cfg, 4, 16, 1e-5, &device);
+        let prefix = Tensor::<3>::zeros([1, 2, 4], &device).squeeze_dim::<2>(0);
+        let mut cache = dec.start(&prefix);
+        for _ in 0..3 {
+            dec.step_cached(&mut cache, Tensor::<1>::zeros([4], &device));
+        }
+        dec.step_cached(&mut cache, Tensor::<1>::zeros([4], &device));
     }
 
     #[test]
