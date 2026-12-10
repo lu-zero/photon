@@ -317,12 +317,12 @@ fn photon_conversion(gguf: &Gguf) -> anyhow::Result<Conversion> {
 }
 
 fn llama_conversion(gguf: &Gguf) -> anyhow::Result<Conversion> {
-    let config = dense_config(gguf, "llama", false)?;
+    let config = dense_config(gguf, "llama", DenseFlavor::PhotonNative)?;
     dense_conversion(gguf, config, "llama")
 }
 
 fn qwen35_conversion(gguf: &Gguf) -> anyhow::Result<Conversion> {
-    let config = dense_config(gguf, "qwen35", true)?;
+    let config = dense_config(gguf, "qwen35", DenseFlavor::MatchSource)?;
     let layers = qwen_attention_layers(gguf);
     if layers.is_empty() {
         return dense_conversion(gguf, config, "qwen35");
@@ -397,7 +397,16 @@ fn dense_conversion(gguf: &Gguf, config: PhotonConfig, arch: &str) -> anyhow::Re
     })
 }
 
-fn dense_config(gguf: &Gguf, arch: &str, match_source_width: bool) -> anyhow::Result<PhotonConfig> {
+/// Which dense config shape to build.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DenseFlavor {
+    /// PHOTON-shaped levels: level 1 concatenates, widths follow the model.
+    PhotonNative,
+    /// Keep every hierarchical block at the source width (Qwen warm start).
+    MatchSource,
+}
+
+fn dense_config(gguf: &Gguf, arch: &str, flavor: DenseFlavor) -> anyhow::Result<PhotonConfig> {
     let d_model = gguf
         .meta_usize(&format!("{arch}.embedding_length"))
         .with_context(|| format!("{arch}.embedding_length"))?;
@@ -432,7 +441,7 @@ fn dense_config(gguf: &Gguf, arch: &str, match_source_width: bool) -> anyhow::Re
     );
     let max_seq_len = context / compression * compression;
 
-    let (mut level1, mut level2) = if match_source_width {
+    let (mut level1, mut level2) = if flavor == DenseFlavor::MatchSource {
         // Keep every hierarchical block at the source model's width so its
         // transformer weights can be reused.
         let heads = if d_model.is_multiple_of(n_head) && (d_model / n_head).is_multiple_of(2) {
@@ -465,7 +474,7 @@ fn dense_config(gguf: &Gguf, arch: &str, match_source_width: bool) -> anyhow::Re
     level1.rope_theta = rope_theta;
     level2.rope_theta = rope_theta;
 
-    if match_source_width {
+    if flavor == DenseFlavor::MatchSource {
         let kv_heads = gguf
             .meta_usize(&format!("{arch}.attention.head_count_kv"))
             .ok();
